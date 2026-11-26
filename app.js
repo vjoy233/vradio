@@ -2265,7 +2265,14 @@ const App = {
       const meta = await this.loadMeta(main);
       if (epoch === this.metaEpoch && main === this.metaMain) this.metaCache = meta;
     }
-    if (!$('discovery').hidden) this.renderDiscovery();
+    if (FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
+      const rows = await DiscoverySidecar.load((u, opts) => fetch(u, opts), 'radio-discovery.json');
+      if (rows.length) this.discoverySidecar = rows;
+    }
+    if (!$('discovery').hidden) {
+      this.renderDiscovery();
+      if (FEATURES.discoverySidecar && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
+    }
   },
   async loadMeta(main) { // 缺 crypto/manifest、批次混态或时序竞争均保守不展示公共来源
     if (!location.protocol.startsWith('http') || typeof main !== 'string') return null;
@@ -2294,6 +2301,20 @@ const App = {
     if (!entry || !entry.u.length) return null;
     const matches = this.state.stations.filter(s => s.u.some(u => entry.u.includes(u)));
     return matches.find(s => keyOf(s) === entry.k) || matches[0] || null;
+  },
+  renderDiscoverySidecar() {
+    const host = $('discBody'); if (!host) return;
+    const rows = this.discoverySidecar || [];
+    const html = '<div class="dsec"><b>精选候选（需手动加入）</b><span class="srcs">独立来源，来源信息仅格式校验，未验证真实性</span></div>' + rows.slice(0, 300).map((r, i) => `<button type="button" class="btn mbtn discrow" data-sidecar="${i}"><span class="dn">${this.esc(r.name)}</span><span class="badge">${this.esc(r.genre || '精选')}</span><span class="srcs">探活并加入个人电台</span></button>`).join('');
+    host.insertAdjacentHTML('beforeend', html);
+    host.querySelectorAll('[data-sidecar]').forEach(b => b.onclick = () => this.addDiscoveryStation(rows[+b.dataset.sidecar]));
+  },
+  async addDiscoveryStation(r) {
+    if (!r || !/^https?:\/\//.test(r.url) || !confirm(`将「${r.name}」加入个人电台并先探活？`)) return;
+    if (!location.protocol.startsWith('http')) { $('status').textContent = 'file:// 无法写入个人电台，请使用 npm start'; return; }
+    const res = await fetch('/api/mystation', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({n:r.name,u:r.url,c:'精选'})}).then(x=>x.json()).catch(()=>null);
+    $('status').textContent = res && res.ok ? `已加入个人电台：${r.name}` : '加入失败：探活未通过或服务不可用';
+    if (res && res.ok) this.reloadMain();
   },
   renderDiscovery() {
     // 卡片快照保留全源：换代后仅按 URL 回绑，避免同名换源误认。

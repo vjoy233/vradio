@@ -2254,6 +2254,7 @@ const App = {
      关时隐藏）。纯本地派生——buildDiscovery 数据注入（质量摘要/健康/最近/radio-meta/revives 全本地），不联网、
      不改主列表排序；点击行统一 startPlay→Player.play（不复制播放决策）。 ---------- */
   dscOpener: null,
+  discoverySidecar: null,
   async openDiscovery() {
     this.dscOpener = document.activeElement;
     $('discovery').hidden = false;

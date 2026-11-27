@@ -2267,7 +2267,8 @@ const App = {
     }
     if (FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
       const rows = await DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots');
-      if (rows.length) this.discoverySidecar = rows;
+      if (rows === null) $('status').textContent = '当前页面缺少安全校验能力，精选候选不可用；请使用 localhost 或 HTTPS';
+      else if (rows.length) this.discoverySidecar = rows;
     }
     if (!$('discovery').hidden) {
       this.renderDiscovery();

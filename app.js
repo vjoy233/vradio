@@ -2265,14 +2265,16 @@ const App = {
       const meta = await this.loadMeta(main);
       if (epoch === this.metaEpoch && main === this.metaMain) this.metaCache = meta;
     }
-    if (FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
+    // 快照哈希仅证明一致性，尚无可信发布与证据链；即使开发开关开启也不得消费候选。
+    const trustedC3Release = false;
+    if (trustedC3Release && FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
       const rows = await DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots');
       if (rows === null) $('status').textContent = '当前页面缺少安全校验能力，精选候选不可用；请使用 localhost 或 HTTPS';
       else if (rows.length) this.discoverySidecar = rows;
     }
     if (!$('discovery').hidden) {
       this.renderDiscovery();
-      if (FEATURES.discoverySidecar && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
+      if (trustedC3Release && FEATURES.discoverySidecar && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
     }
   },
   async loadMeta(main) { // 缺 crypto/manifest、批次混态或时序竞争均保守不展示公共来源

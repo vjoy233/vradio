@@ -49,6 +49,14 @@ e=fixture(); e.mainUrls=e.candidates.slice(0,26).map(x=>x.url); assert(E.evaluat
 e=fixture(); e.rounds.forEach(a=>a.results.forEach((x,i)=>{if(i<26)x.code='SHORT_BODY';})); assert(E.evaluate(e).failures.some(x=>x.includes('SHORT_BODY')));
 e=fixture(); e.rounds[0].results[0].code='EXCEPTION'; assert(E.evaluate(e).failures.some(x=>x.includes('程序异常')));
 e=fixture(); e.rounds[0].results=[]; assert(E.evaluate(e).failures.some(x=>x.includes('覆盖率')));
+// JSON 数组会被正则隐式转为字符串；即使各轮共享相同数组引用也必须拒绝。
+for (const field of ['commit','scriptCommit']) {
+  for (const value of [[field === 'commit' ? commit : scriptCommit], null, 123, {}, 'A'.repeat(40), 'a'.repeat(39)]) {
+    e=fixture(); e[field]=value; e.rounds.forEach(round => { round[field]=value; });
+    r=E.evaluate(e); assert.equal(r.structure,'INVALID', field + ': ' + JSON.stringify(value));
+    assert.equal(r.arithmetic,'NOT_EVALUATED'); assert.equal(r.decision,'NO_GO');
+  }
+}
 e=fixture(); e.rounds[0].scriptCommit=commit; assert.equal(E.evaluate(e).structure,'INVALID');
 e=fixture(); e.candidates[0].url='https://u:p@example.test/a'; assert.equal(E.evaluate(e).structure,'INVALID');
 e=fixture(); e.mainUrls=null; assert.equal(E.evaluate(e).structure,'INVALID');
@@ -61,6 +69,8 @@ try {
   p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f,path.join(dir,'out.json')],{encoding:'utf8'}); assert.equal(p.status,2); assert(!fs.existsSync(path.join(dir,'out.json')));
   p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),'https://example.test/x.json'],{encoding:'utf8'}); assert.equal(p.status,2);
   const bad=fixture(); bad.rounds[0].results=[]; fs.writeFileSync(f,JSON.stringify(bad)); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,1); assert.equal(JSON.parse(p.stdout).decision,'NO_GO');
+  const badSha=fixture(); badSha.commit=[commit]; badSha.rounds.forEach(x=>{x.commit=[commit];}); fs.writeFileSync(f,JSON.stringify(badSha));
+  p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,1); r=JSON.parse(p.stdout); assert.equal(r.structure,'INVALID'); assert.equal(r.arithmetic,'NOT_EVALUATED'); assert.equal(r.decision,'NO_GO');
   fs.writeFileSync(f,'{'); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,2);
 } finally { fs.readdirSync(dir).forEach(name => fs.unlinkSync(path.join(dir,name))); fs.rmdirSync(dir); }
 console.log('c3-evidence: offline arithmetic and CLI tests passed');

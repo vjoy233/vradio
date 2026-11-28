@@ -107,6 +107,30 @@ class LightUpdateTest {
     }
   }
 
+  @Test fun 旧台标告警纳入确认且不自动清除() = runBlocking {
+    val dir = tmp.newFolder()
+    val legacy = java.io.File(dir, "full-sync-logo-retry")
+    legacy.writeText("pending")
+    assertEquals("不可读取", SyncBarrier.notice(dir, move = { _, _ -> false }))
+    assertTrue(legacy.exists())
+    val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
+    val token = lu.unknownNotice()!!
+    SyncBarrier.begin(dir); SyncBarrier.finish(dir)
+    assertEquals(token, lu.unknownNotice())
+    legacy.writeText("新告警")
+    val next = lu.unknownNotice()!!
+    assertTrue(next != token)
+    assertFalse(lu.acknowledgeUnknown(token))
+    assertTrue(lu.acknowledgeUnknown(next))
+    assertFalse(legacy.exists())
+  }
+
+  @Test fun 元数据解析与绑定均须成立() {
+    assertTrue(io.github.vjoy233.vradio.ui.metadataUnavailable(false, true))
+    assertTrue(io.github.vjoy233.vradio.ui.metadataUnavailable(true, false))
+    assertFalse(io.github.vjoy233.vradio.ui.metadataUnavailable(true, true))
+  }
+
   @Test fun 多告警部分删除失败可重新读取并确认() = runBlocking {
     val dir = tmp.newFolder()
     val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
@@ -130,7 +154,7 @@ class LightUpdateTest {
     val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
     assertEquals("不可读取", lu.unknownNotice())
     assertFalse(lu.acknowledgeUnknown("不可读取"))
-    assertEquals("不可读取", SyncBarrier.notice(tmp.root) { throw SecurityException("拒绝访问") })
+    assertEquals("不可读取", SyncBarrier.notice(tmp.root, list = { throw SecurityException("拒绝访问") }))
   }
 
   @Test fun 告警写后崩溃恢复不得丢旧告警() = runBlocking {

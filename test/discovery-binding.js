@@ -28,5 +28,14 @@ global.fetch = async p => ({ok:true,text:async () => p.startsWith('sync-manifest
   resolve({v:1,stations:{old:{}}}); await pending;
   assert.strictEqual(App.metaCache, null);
   Object.assign(App, orig);
+  // 真实发现页文案：30 天只约束最近观察时间，质量评级使用累计样本。
+  global.Player = {station:null, connecting:false}; global.FEATURES = {sourceExplain:false};
+  global.QualityStore = {summary: () => ({stability:'good', directCount:1, lastObservedAt:Date.now()})};
+  global.qExplain = () => ({level:'good'});
+  App.state.stations = [{c:'分类', n:'测试', u:['https://example.com/']}];
+  App.cfg = {hideC:{}}; App.recents = []; App.revives = new Map();
+  App.renderDiscovery();
+  assert(els.discBody.innerHTML.includes('最近 30 天有观察，累计质量评级良好且有直流源'));
+  assert(!els.discBody.innerHTML.includes('近 30 天稳定性 good'));
   console.log('发现 meta 同批绑定、混态及异步换代通过');
 })().catch(e => { console.error(e); process.exitCode = 1; });

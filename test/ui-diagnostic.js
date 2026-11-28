@@ -7,7 +7,7 @@ const sb = { console, URL, setTimeout, clearTimeout, location: { protocol: 'http
   document: { activeElement: null, getElementById: id => els[id] || (els[id] = {}), body: { appendChild() {} }, createElement: () => ({ style: {}, select() {}, remove() {} }), execCommand: () => false },
   QualityStore: { recordDiagnostic: (...x) => records.push(x) }, fetch: () => new Promise((resolve, reject) => pending.push({ resolve, reject })) };
 vm.createContext(sb); vm.runInContext(src.slice(0, m.index) + '\nthis.App = App;', sb);
-const app = sb.App; app.renderDetail = () => {}; app.mEditorRepaint = () => {}; app.toast = x => toasts.push(x);
+const app = sb.App, renderDetail = app.renderDetail; app.renderDetail = () => {}; app.mEditorRepaint = () => {}; app.toast = x => toasts.push(x);
 const projection = require('../quality-store'); sb.qExplain = projection.qExplain; sb.diagnosticAction = projection.diagnosticAction;
 const s = { c: '分类', n: '电台', u: ['https://user:pass@example.com/secret?token=abc#frag', 'https://example.org/live'], dis: [] };
 app.state.stations = [s];
@@ -18,6 +18,13 @@ const respond = (req, url) => req.resolve({ ok: true, json: async () => ({ resul
   respond(fresh, s.u[0]); await new Promise(setImmediate); assert.equal(records.length, 1);
   const bulk = app.checkStationSources(s), a = pending.shift(); const single = app.recheckSource(s, 1), b = pending.shift();
   respond(a, s.u[0]); await bulk; assert.equal(app.detail.loading, true); respond(b, s.u[1]); await single; assert.equal(app.detail.loading, false); assert.equal(records.length, 2); assert.equal(app.detail.results[1].url, s.u[1]);
+  const oldBulk = app.checkStationSources(s), oldReq = pending.shift();
+  s.u[1] = 'https://example.net/replaced';
+  const newSingle = app.recheckSource(s, 1), newReq = pending.shift();
+  const count = records.length; respond(oldReq, s.u[0]); await oldBulk;
+  assert.equal(app.detail.loading, true); assert.equal(records.length, count);
+  respond(newReq, s.u[1]); await newSingle; assert.equal(app.detail.loading, false); assert.equal(records.length, count + 1);
+  records.pop(); // 以下既有断言以此前的记录数为基准
   const changed = app.recheckSource(s, 1), c = pending.shift(); s.u[1] = 'https://example.net/new'; respond(c, 'https://example.org/live'); await changed; assert.equal(records.length, 2); assert.equal(app.detail.loading, false); // URL 已变但无新请求：清理本请求 loading
   const next = app.checkStationSources(s), c2 = pending.shift(); c2.resolve({ status: 400, json: async () => ({ detail: '仅允许公网 http(s) 地址' }) }); await next; assert.equal(app.detail.loading, false);
   const closing = app.recheckSource(s, 1), d = pending.shift(); app.closeDetail(); d.reject(new Error('secret')); await closing; assert.equal(records.length, 2);
@@ -37,6 +44,18 @@ const respond = (req, url) => req.resolve({ ok: true, json: async () => ({ resul
   sb.QualityStore.summary = () => ({ okCount: 4, failCount: 0, stability: 'good', lastObservedAt: 1, avgLatencyMs: 10, disconnects: 0, metadata: 'none' });
   const quality = app.qualityHtml(s); assert(quality.includes('质量未知')); assert(quality.includes('累计成功率'));
   assert.equal(sb.diagnosticAction('NETWORK', 403).action, 'configure');
+  // 未知 action（包括 Object.prototype 属性名）均不得泄漏到详情文案。
+  app.renderDetail = renderDetail;
+  app.state.stations = [s]; app.detail.stationKey = s.c + '|' + s.n; els.detail.hidden = false;
+  s.dU = s.u.slice(); app.detail.results = [{ url: new URL(s.u[0]).href, code: 'FUTURE', ok: false }];
+  app.favKeys = () => new Set(); app.favBtn = () => ''; app.dSrcRows = () => ({ dis: [], urls: s.u, order: [0, 1], labels: {} });
+  sb.Player = { getSourceState: () => ({}), getFailureSnapshot: () => null }; sb.Store = { get: () => null }; sb.Logos = { visual: () => '' };
+  app.qualityHtml = () => ''; app.cfg = { srcLabels: {} };
+  for (const action of ['future_action', 'toString']) {
+    sb.diagnosticAction = () => ({ action }); app.renderDetail();
+    assert(els.detailBody.innerHTML.includes('建议重新诊断')); assert(!els.detailBody.innerHTML.includes('undefined'));
+  }
+  app.renderDetail = () => {}; sb.diagnosticAction = projection.diagnosticAction;
   const legacy = { c: '旧', n: '旧', u: ['HTTP://EXAMPLE.COM:80'], dis: [] };
   sb.QualityStore.stations = { [legacy.u[0]]: { sources: { 'http://example.com/': { lastOkAt: 20 } } } };
   assert.equal(app.successfulSource(legacy), 0);

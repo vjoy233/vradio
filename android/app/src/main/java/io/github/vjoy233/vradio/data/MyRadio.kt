@@ -27,9 +27,15 @@ class MyRadio(private val dir: File) {
     val bytes = java.nio.file.Files.readAllBytes(file.toPath())
     val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
     ImportSnapshot.Present(text)
-  } catch (_: java.nio.file.NoSuchFileException) { ImportSnapshot.Missing }
+  } catch (e: java.nio.file.NoSuchFileException) {
+    // 父目录异常不是目标文件不存在；不要把无法确认的状态当作可回滚的缺文件。
+    val attrs = java.nio.file.Files.readAttributes(dir.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
+    if (!attrs.isDirectory) throw e
+    ImportSnapshot.Missing
+  }
 
   // 捕获失败时不进入提交回调，因此任何 apply 都不会执行；v1 不读也不回滚 my。
+  @Synchronized
   fun withImportSnapshot(my: List<String>?, commit: (ImportSnapshot?) -> String?): String? {
     val snapshot = if (my == null) null else try { captureImport() } catch (e: Exception) {
       return "个人电台快照读取失败：${e.message ?: e.javaClass.simpleName}"

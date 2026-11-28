@@ -52,6 +52,35 @@ class MyRadioTest {
     assertTrue(run(listOf("new"), false)!!.contains("快照读取失败"))
     assertEquals(0, writes)
     assertTrue(file.readBytes().contentEquals(byteArrayOf(0xc3.toByte(), 0x28)))
+    val missingParent = MyRadio(File(dir, "missing-parent"))
+    var invoked = false
+    assertTrue(missingParent.withImportSnapshot(listOf("new")) { invoked = true; null }!!.contains("快照读取失败"))
+    assertFalse(invoked)
+  }
+
+  @Test fun importSnapshotSerializesWithReplace() {
+    val entered = java.util.concurrent.CountDownLatch(1)
+    val release = java.util.concurrent.CountDownLatch(1)
+    val attempted = java.util.concurrent.CountDownLatch(1)
+    val finished = java.util.concurrent.CountDownLatch(1)
+    val importer = Thread {
+      mr.withImportSnapshot(listOf("import")) { old ->
+        assertTrue(mr.replace("import"))
+        entered.countDown()
+        check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        mr.restoreImport(old!!)
+        null
+      }
+    }
+    val writer = Thread { attempted.countDown(); mr.replace("concurrent"); finished.countDown() }
+    importer.start()
+    try {
+      assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+      writer.start()
+      assertTrue(attempted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+      assertFalse(finished.await(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+    } finally { release.countDown(); importer.join(5000); if (writer.isAlive) writer.join(5000) }
+    assertEquals("concurrent\r\n", mr.readText())
   }
 
   @Test fun appendNewCategoryOpensSection() { // 新分类：尾部空行分隔 + 节头 + 行（首写剥掉行首 \r\n），CRLF 收尾

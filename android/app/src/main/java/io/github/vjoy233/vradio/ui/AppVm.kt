@@ -1515,7 +1515,8 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
                 val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
                 return listenSidecar.save(ListenStats.trim(st))
               }
-              val e = myRadio.withImportSnapshot(pay.my) { myOld -> Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
+              myRadio.withImportSnapshot(pay.my) { myOld ->
+                val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
                 { Store.applyAllChecked(pay.data) },                     // 白名单键写入/缺键 remove；落盘失败可感知（三轮 P1-2）
                 { Store.applyAllChecked(snap) },
                 { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },   // v1 无 my 不动；v2 读 my；v3 读 myRadio
@@ -1524,9 +1525,10 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
                 { qSnap == null || quality.restore(qSnap) },             // 失败恢复旧 quality 快照（replaceImport 内部已自恢复，此处兜底盘面）
                 { lsData == null || lsApply() },                         // 收听统计四件事务收官（B4）
                 { lsSnap == null || listenSidecar.save(lsSnap) },        // 失败恢复旧统计快照（save 回执失败仅内存不留）
-              ), lsData) }
-              lib.myText = myRadio.readText()
-              e
+                ), lsData)
+                lib.myText = myRadio.readText()
+                e
+              }
             }
             if (err != null) {
               toast(if (err.startsWith("个人电台快照读取失败：")) "导入失败：$err；未执行导入写入" else Backup.importFailureMessage(err))

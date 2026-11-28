@@ -2233,7 +2233,14 @@ const App = {
     const b = this.dscOpener && this.dscOpener.isConnected ? this.dscOpener : null;
     if (b && b.focus) b.focus();
   },
+  resolveDiscovery(entry) {
+    if (!entry || !entry.u.length) return null;
+    const matches = this.state.stations.filter(s => s.u.some(u => entry.u.includes(u)));
+    return matches.find(s => keyOf(s) === entry.k) || matches[0] || null;
+  },
   renderDiscovery() {
+    // 卡片快照保留全源：换代后仅按 URL 回绑，避免同名换源误认。
+    this.discEntries = new Map(this.state.stations.map(s => [keyOf(s), { k:keyOf(s), u:s.u.slice() }]));
     const d = buildDiscovery({
       rows: this.state.stations.map(s => ({ k: keyOf(s), n: s.n, c: s.c, u0: s.u[0] || '', u: s.u,
         hidden: !!(s.hidden || this.cfg.hideC[s.c]), dead: s.health === 'dead', om: s.om ? 1 : 0,
@@ -2258,12 +2265,13 @@ const App = {
       if (!list.length && !(id === 'stable' && d.unknown)) continue;
       html += `<div class="dsec"><b>${t}</b><span class="srcs">${desc}</span></div>`;
       if (!list.length) { html += `<div class="srcs" style="padding:2px 0 8px">暂无质量数据（播放与体检后自动累计）</div>`; continue; }
-      html += list.map(r => `<button type="button" class="btn mbtn discrow" data-k="${this.esc(r.k)}" title="播放：${this.esc(r.n)}">
+      const favs = this.favKeys();
+      html += list.map(r => `<div class="disccard"><button type="button" class="btn mbtn discrow" data-act="play" data-k="${this.esc(r.k)}" title="播放：${this.esc(r.n)}">
         <span class="dn">${this.esc(r.n)}</span><span class="badge">${this.esc(r.c)}</span>
         ${FEATURES.sourceExplain ? r.origins.map(o => `<span class="badge">${this.esc(({gao:'国内上游',eu:'欧美上游',unknown:'来源未知',personal:'个人来源',adjusted:'个人追加'})[o] || '来源未知')}</span>`).join('') : ''}
         ${FEATURES.sourceExplain ? `<span class="srcs">${({good:'稳定',fair:'一般 · 建议重测',poor:'不稳定 · 建议重测',unknown:'暂无可信质量样本'})[r.explain.level] || '暂无可信质量样本'}</span>` : ''}
         ${id === 'fresh' || id === 'recentlyVerified' ? `<span class="srcs">${this.fmtAgo(r.at)}</span>` : r.obs ? `<span class="srcs">${this.fmtAgo(r.obs)}</span>` : ''}
-      </button>`).join('');
+      </button><button type="button" class="btn discact" data-act="fav" data-k="${this.esc(r.k)}" aria-pressed="${favs.has(r.k)}" aria-label="${favs.has(r.k) ? '取消收藏' : '收藏'}：${this.esc(r.n)}">${favs.has(r.k) ? '★' : '☆'}</button><button type="button" class="btn discact" data-act="detail" data-k="${this.esc(r.k)}" aria-label="详情：${this.esc(r.n)}">ⓘ</button></div>`).join('');
     }
     $('discBody').innerHTML = html || '<div class="empty">暂无推荐——收藏/播放/体检后这里会越来越准</div>';
   },
@@ -2725,10 +2733,17 @@ const App = {
     $('discClose').onclick = () => this.closeDiscovery();
     $('discovery').onclick = e => {
       if (e.target === $('discovery')) return this.closeDiscovery(); // 点遮罩关闭
-      const b = e.target.closest('[data-k]'); if (!b) return;
-      this.closeDiscovery();
-      const s = this.state.stations.find(x => keyOf(x) === b.dataset.k);
-      if (s) this.startPlay(s);
+      const b = e.target.closest('button[data-act][data-k]'); if (!b) return;
+      const s = this.resolveDiscovery(this.discEntries && this.discEntries.get(b.dataset.k)); if (!s) return;
+      if (b.dataset.act === 'fav') {
+        this.toggleFav(s);
+        const on = this.favKeys().has(keyOf(s));
+        // 同台可出现在多组；原位更新，保留键盘焦点与发现页滚动位置。
+        $('discBody').querySelectorAll('button[data-act="fav"]').forEach(x => { if (this.resolveDiscovery(this.discEntries.get(x.dataset.k)) === s) {
+          x.setAttribute('aria-pressed', String(on)); x.setAttribute('aria-label', (on ? '取消收藏：' : '收藏：') + s.n); x.textContent = on ? '★' : '☆';
+        } });
+      } else if (b.dataset.act === 'detail') this.openDetail(s);
+      else if (b.dataset.act === 'play') { this.closeDiscovery(); this.startPlay(s); }
     };
     Player.ontick = ms => {
       const b = $('sleepBtn'), lab = $('sleepLab');
@@ -2983,8 +2998,8 @@ const App = {
         // 编辑区内 Esc = 进入离开确认（§2.3/§5.3：未保存草稿时 Esc → 三选，stay 回原输入）；mq 搜索框自清不在此列
         const ae = document.activeElement;
         const inDetailEdit = !!(ae && $('dEdit').contains(ae)), inManageEdit = !!(ae && $('mEdit').contains(ae));
-        if (!$('detail').hidden && (inDetailEdit || !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))) this.mDepart(() => { this.mEditorEnd(); this.closeDetail(); }); // 详情中心（B1 + P4 草稿门）
-        if (!$('discovery').hidden && !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) this.closeDiscovery(); // 发现页（B3）
+        if (!$('detail').hidden && (inDetailEdit || !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))) { this.mDepart(() => { this.mEditorEnd(); this.closeDetail(); }); return; } // 只关闭最上层详情
+        if (!$('discovery').hidden && !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) { this.closeDiscovery(); return; } // 发现页（B3）
         if (!$('manage').hidden && (inManageEdit || !/^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName))) this.manageClose();
         $('lowfreq').classList.remove('open'); $('moreBtn').setAttribute('aria-expanded', 'false');
         $('sleepMenu').hidden = true;
@@ -2994,7 +3009,7 @@ const App = {
         $('namett').hidden = true; // 长名提示单例（P3/§4.2）：Esc 可关
       }
       if (e.key === 'Tab' && (!$('editorConfirm').hidden || !$('manage').hidden || !$('detail').hidden || !$('discovery').hidden)) { // 焦点困在最上层弹窗内（UI 审计 P2-7）：确认弹窗优先（最上层只困确认层）
-        const dlg = !$('editorConfirm').hidden ? $('editorConfirm') : !$('manage').hidden ? $('manage') : !$('detail').hidden ? $('detail') : $('discovery');
+        const dlg = !$('editorConfirm').hidden ? $('editorConfirm') : !$('detail').hidden ? $('detail') : !$('discovery').hidden ? $('discovery') : $('manage');
         const f = [...dlg.querySelectorAll('button,input,select')].filter(x => !x.disabled && x.offsetParent !== null);
         if (!f.length) return;
         const first = f[0], last = f[f.length - 1];

@@ -208,6 +208,26 @@ async function run(chromium) {
       return {k, u0:s.u[0]};
     });
     check('D1 发现展示来源与质量摘要', await page.locator('#discBody .discrow').count() > 0 && await page.locator('#discBody .discrow .srcs').count() > 0 && await page.locator('#discBody .discrow .srcs').evaluateAll(xs => xs.some(x => /来源未知|暂无可信质量样本|稳定|一般|不稳定/.test(x.textContent))));
+    // 构造同台跨组副本，验证原位同步而不是空集合通过。
+    await page.evaluate(() => { const c = document.querySelector('#discBody .disccard'); document.getElementById('discBody').appendChild(c.cloneNode(true)); });
+    const fav = page.locator('#discBody .disccard').first().locator('[data-act="fav"]');
+    const initialFav = await fav.getAttribute('aria-pressed');
+    await fav.focus(); await page.keyboard.press('Space');
+    check('D4 空格收藏不误播、焦点保留且同台各组同步', await page.evaluate(d => {
+      const bs = [...document.querySelectorAll('#discBody [data-act="fav"]')].filter(x => x.dataset.k === d.k);
+      return bs.length >= 2 && window.__discCalls === 0 && !document.getElementById('discovery').hidden && document.activeElement === bs[0] && bs.every(x => x.getAttribute('aria-pressed') === String(App.favKeys().has(d.k)));
+    }, disc) && await fav.getAttribute('aria-pressed') !== initialFav);
+    await page.keyboard.press('Enter');
+    check('D5 回车取消收藏且状态还原', await fav.getAttribute('aria-pressed') === initialFav && await page.evaluate(() => window.__discCalls === 0));
+    // 模拟同步后改名/换分类：旧卡按源 URL 回绑新对象，而非静默失效。
+    await page.evaluate(d => { const s = App.state.stations.find(x => x.u[0] === d.u0); const impostor = {...s, u:['http://different.invalid/']}; s.n += '改名'; s.c += '改类'; App.state.stations.unshift(impostor); }, disc);
+    const detail = page.locator('#discBody .disccard').first().locator('[data-act="detail"]');
+    await detail.focus(); await page.keyboard.press('Enter');
+    check('D6 详情指向所选台且不误播', await page.evaluate(d => !document.getElementById('detail').hidden && App.detailStation().u[0] === d.u0 && window.__discCalls === 0, disc));
+    await page.locator('#dClose').focus(); await page.keyboard.press('Shift+Tab');
+    check('D6b Tab 焦点留在最上层详情', await page.evaluate(() => document.getElementById('detail').contains(document.activeElement)));
+    await page.keyboard.press('Escape');
+    check('D7 关闭详情返回发现并归还焦点', await detail.evaluate(el => document.activeElement === el && !document.getElementById('discovery').hidden && document.getElementById('detail').hidden));
     await page.locator('#discBody .discrow').first().click();
     check('D2 卡片仅调用既有播放入口一次且指向选中台', await page.evaluate(d => window.__discCalls === 1 && !!Player.connecting && Player.connecting.u[0] === d.u0, disc));
     check('D3 返回后筛选不变', await page.evaluate(p => App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword && document.getElementById('discovery').hidden, prior));

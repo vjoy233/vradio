@@ -108,7 +108,7 @@ ok('纯函数：Node 直跑无 DOM/网络依赖（不产生网络请求）', () 
 
 ok('稳定直连文案保守，不虚称滚动时间窗口', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
-  assert(source.includes("['stable', '稳定直连', '质量评估良好且有直流源']"));
+  assert(source.includes("['stable', '稳定直连', '最近 30 天有观察，累计质量评级良好且有直流源']"));
   assert(!source.includes('近 30 天稳定性 good 且有直流源'));
 });
 

@@ -527,7 +527,8 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   private fun consumePending() {
     val sc = pendingSc; pendingSc = null
     when (BootArbitration.decide(sc, addPreset.value != null)) {
-      BootArbitration.Action.RESUME -> if (sc == "last") resumeLast() else resumeLastIfWanted()
+      BootArbitration.Action.RESUME_LAST -> resumeLast()
+      BootArbitration.Action.RESUME -> resumeLastIfWanted()
       BootArbitration.Action.SHORTCUT -> {
         val s = runCatching { lib.stations.firstOrNull { it.key == sc } }.getOrNull()
         if (s != null) startPlay(s)

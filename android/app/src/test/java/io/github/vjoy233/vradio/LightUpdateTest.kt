@@ -69,6 +69,41 @@ class LightUpdateTest {
       "https://api.github.com/repos/vjoy233/vradio/contents/logos.txt" to logos,
       "https://api.github.com/repos/vjoy233/vradio/contents/radio-meta.json" to meta)
 
+  @Test fun 旧轻更新接管告警持久且确认受世代保护() = runBlocking {
+    val dir = tmp.newFolder()
+    val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
+    java.io.File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir); SyncBarrier.finish(dir)
+    val first = lu.unknownNotice()!!
+    assertFalse(java.io.File(dir, "light-update.pending").exists())
+    assertEquals(first, LightUpdate(Gh(FakeHttp(emptyMap())), dir).unknownNotice())
+    SyncBarrier.begin(dir); SyncBarrier.finish(dir)
+    assertEquals(first, lu.unknownNotice()) // 后续同步不自动清除
+    java.io.File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir)
+    assertFalse(lu.acknowledgeUnknown(first)) // 屏障期间不可确认
+    SyncBarrier.finish(dir)
+    val second = lu.unknownNotice()!!
+    assertTrue(first != second)
+    assertFalse(lu.acknowledgeUnknown(first))
+    assertEquals(second, lu.unknownNotice())
+    assertFalse(SyncBarrier.acknowledge(dir, second) { throw java.io.IOException("fail") })
+    assertEquals(second, lu.unknownNotice())
+    assertTrue(lu.acknowledgeUnknown(second)); assertNull(lu.unknownNotice())
+  }
+
+  @Test fun 告警写失败保留同步屏障和旧重试意图() {
+    val dir = tmp.newFolder()
+    java.io.File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir)
+    try {
+      SyncBarrier.finish(dir, write = { _, _ -> throw java.io.IOException("write failed") })
+      throw AssertionError("应抛出写入错误")
+    } catch (e: java.io.IOException) { assertEquals("write failed", e.message) }
+    assertTrue(SyncBarrier.active(dir))
+    assertTrue(java.io.File(dir, "light-update.pending").exists())
+  }
+
   @Test fun 从未更新读数为null() {
     val lu = LightUpdate(Gh(FakeHttp(emptyMap())), tmp.newFolder())
     runBlocking {

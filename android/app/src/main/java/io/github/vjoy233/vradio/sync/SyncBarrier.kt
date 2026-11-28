@@ -17,8 +17,27 @@ internal object SyncBarrier {
     if (!marker.isFile) writeTextAtomic(marker, "pending")
     if (!marker.isFile) throw IOException("端内同步屏障写入失败")
   }
-  fun finish(dir: File, delete: (File) -> Boolean = { it.delete() }) {
+  // 调用方须持有 mutex：先持久记录未知状态，再丢弃旧重试意图。每次新事件换 token。
+  fun notice(dir: File): String? {
+    val names = dir.list() ?: return "不可读取"
+    return names.filter { it.matches(Regex("light-update-unknown-[0-9a-f-]{36}")) }.sorted().takeIf { it.isNotEmpty() }?.joinToString(",")
+  }
+  fun acknowledge(dir: File, token: String, delete: (File) -> Boolean = { it.delete() }): Boolean {
+    if (active(dir) || notice(dir) != token || token == "不可读取") return false
+    return token.split(",").all { name ->
+      val f = File(dir, name)
+      runCatching { delete(f) && !f.exists() }.getOrDefault(false)
+    }
+  }
+  fun finish(dir: File, write: (File, String) -> Unit = ::writeTextAtomic,
+             delete: (File) -> Boolean = { it.delete() }) {
     val light = File(dir, "light-update.pending")
+    if (light.exists()) {
+      val token = java.util.UUID.randomUUID().toString()
+      val alert = File(dir, "light-update-unknown-$token")
+      write(alert, token)
+      if (!alert.isFile || alert.readText() != token) throw IOException("未知状态告警写入失败，请重试端内同步")
+    }
     if (light.exists() && (!delete(light) || light.exists())) throw IOException("旧轻更新标记清理失败，请重试端内同步")
     val barrier = File(dir, "full-sync.pending")
     if (barrier.exists() && (!delete(barrier) || barrier.exists())) throw IOException("端内同步屏障清理失败，请重试端内同步")

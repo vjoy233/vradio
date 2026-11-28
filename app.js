@@ -2245,9 +2245,14 @@ const App = {
     this.renderDiscovery();
     if (trustedC3Release && FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
       // 指针、当前代、上一代各 5 秒；正常调度下总预算留 1 秒余量供回退。
-      const result = await this.discoveryFlight('discoverySideFlight', signal => window.DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots', 5000, signal), null, 16000);
-      const rows = result.value;
+      const load = signal => window.DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots', 5000, signal);
+      let result = await this.discoveryFlight('discoverySideFlight', load, generation, 16000);
       if (!current() || !FEATURES.discoverySidecar) return;
+      if (result.tag !== generation) {
+        result = await this.discoveryFlight('discoverySideFlight', load, generation, 16000);
+        if (!current() || !FEATURES.discoverySidecar) return;
+      }
+      const rows = result.tag === generation ? result.value : null;
       if (rows && rows.length) { this.discoverySidecar = rows; this.renderDiscovery(); }
     }
   },

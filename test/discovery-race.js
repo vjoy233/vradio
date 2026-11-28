@@ -52,12 +52,32 @@ App.state.stations = []; App.cfg = {hideC:{}}; App.recents = []; App.revives = n
     stuck.resolve({old:true}); await flush(); assert.deepStrictEqual(App.metaCache, {stations:{new:true}});
 
     App.closeDiscovery(); App.discoverySidecar = null; App.metaCache = {stations:{}}; FEATURES.discoverySidecar = true;
-    let side = deferred(); calls = 0;
-    window.DiscoverySidecar = {loadSnapshot:() => { calls++; return side.promise; }};
+    let side = deferred(), sideNew = deferred(); calls = 0;
+    window.DiscoverySidecar = {loadSnapshot:() => (++calls === 1 ? side.promise : sideNew.promise)};
     const e = App.openDiscovery(); await flush(); App.closeDiscovery(); const f = App.openDiscovery(); await flush();
-    assert.strictEqual(calls, 1); const rows = [{name:'新候选',genre:'精选',url:'https://example.org/'}];
-    side.resolve(rows); await Promise.all([e,f]); assert.strictEqual(App.discoverySidecar, rows);
+    assert.strictEqual(calls, 1, '旧请求结束前保持逻辑单飞');
+    side.resolve([{name:'过期候选',url:'https://old.example/'}]); await flush();
+    assert.strictEqual(calls, 2, '重开后启动新世代请求'); assert.strictEqual(App.discoverySidecar, null);
+    assert(!body.innerHTML.includes('过期候选'), '旧请求不渲染');
+    const rows = [{name:'新候选',genre:'精选',url:'https://example.org/'}];
+    sideNew.resolve(rows); await Promise.all([e,f]); assert.strictEqual(App.discoverySidecar, rows);
     App.renderDiscovery(); App.renderDiscovery(); assert.strictEqual((body.innerHTML.match(/精选候选（需手动加入）/g) || []).length, 1);
+
+    // 多次开关、旧 flight 超时及迟到：只最新等待者可启动尾随并写回。
+    App.closeDiscovery(); App.discoverySidecar = null; let stalled = deferred(), latest = deferred(), oldSignal; calls = 0;
+    window.DiscoverySidecar = {loadSnapshot:(fetcher, base, ms, s) => { calls++; if (calls === 1) { oldSignal = s; return stalled.promise; } return latest.promise; }};
+    const g = App.openDiscovery(); await flush(); App.closeDiscovery(); const h = App.openDiscovery(); await flush();
+    App.closeDiscovery(); const i = App.openDiscovery(); await flush(); assert.strictEqual(calls, 1);
+    clock.tick(16000); await flush(); assert(oldSignal.aborted); assert.strictEqual(calls, 2);
+    stalled.resolve([{name:'迟到候选',url:'https://old.example/'}]); await flush(); assert.strictEqual(App.discoverySidecar, null);
+    latest.resolve(rows); await Promise.all([g,h,i]); assert.strictEqual(App.discoverySidecar, rows);
+
+    // 关闭开关后旧请求收尾不得触发尾随，也不得写回。
+    App.closeDiscovery(); App.discoverySidecar = null; side = deferred(); calls = 0;
+    window.DiscoverySidecar = {loadSnapshot:() => { calls++; return side.promise; }};
+    const j = App.openDiscovery(); await flush(); App.closeDiscovery(); const k = App.openDiscovery(); await flush();
+    FEATURES.discoverySidecar = false; side.resolve(rows); await Promise.all([j,k]);
+    assert.strictEqual(calls, 1); assert.strictEqual(App.discoverySidecar, null); FEATURES.discoverySidecar = true;
     // 真正经过 App → loadSnapshot：指针慢接近 5 秒，当前代超时，上一代仍有完整预算。
     App.closeDiscovery(); App.discoverySidecar = null;
     window.DiscoverySidecar = require('../discovery-sidecar');

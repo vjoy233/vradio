@@ -5,7 +5,8 @@ const { boot } = require('./harness/api-client');
 
 async function main() {
   const denied = ['::ffff:7f00:1', '0:0:0:0:0:ffff:127.0.0.1', 'fe80::1%lo0', '::ffff:127.0.0.1%eth0', '::ffff:a00:1', '::ffff:6440:1', '::ffff:a9fe:1', '::ffff:c0a8:1', '::ffff:ac10:1', '::ffff:0:1', '::1', '::', 'fc00::1', 'fdff::1', 'fe80::1', 'febf::1'];
-  const allowed = ['::ffff:808:808', '::ffff:6440:0'.replace('6440', '643f'), '::ffff:ac20:1', '2001:4860:4860::8888', 'fec0::1'];
+  // 下列嵌入 IPv4 的形式不是 mapped，沿用现有 IPv6 策略；放行不表示网络一定可达。
+  const allowed = ['::ffff:808:808', '::ffff:6440:0'.replace('6440', '643f'), '::ffff:ac20:1', '::ffff:0:7f00:1', '::7f00:1', '64:ff9b::7f00:1', '2002:7f00:1::', '2001:4860:4860::8888', 'fec0::1'];
   for (const ip of denied) assert.strictEqual(safeTarget('http://[' + ip + ']/'), null, ip);
   for (const ip of allowed) assert.ok(safeTarget('http://[' + ip + ']/'), ip);
   for (const ip of ['100.64.0.1', '127.0.0.1', '10.0.0.1']) assert.strictEqual(safeTarget('http://' + ip), null, ip);
@@ -24,6 +25,19 @@ async function main() {
       dns.lookup = (host, opts, cb) => cb(null, ip, 6);
       const rejected = await new Promise(resolve => guardLookup('fixture.invalid', {}, e => resolve(!!e)));
       assert.strictEqual(rejected, denied.includes(ip), 'lookup ' + ip);
+    }
+    // 模拟 all 结果结构损坏，确实触发地址判定的 catch，而非 zone ID 提前拒绝。
+    dns.lookup = (host, opts, cb) => cb(null, [null]);
+    let calls = 0;
+    guardLookup('fixture.invalid', { all: true }, e => { calls++; assert.match(e.message, /目标解析地址非法/); });
+    assert.strictEqual(calls, 1, '异常地址应恰好回调一次');
+    // 调用方异常应原样传播，不能被误认为 DNS 地址异常再调用一次。
+    for (const ip of ['8.8.8.8', '127.0.0.1']) {
+      dns.lookup = (host, opts, cb) => cb(null, ip, 4);
+      calls = 0;
+      const thrown = new Error('consumer error');
+      assert.throws(() => guardLookup('fixture.invalid', {}, () => { calls++; throw thrown; }), e => e === thrown);
+      assert.strictEqual(calls, 1, '调用方异常不得导致重复回调');
     }
   } finally { dns.lookup = original; }
   let hits = 0;

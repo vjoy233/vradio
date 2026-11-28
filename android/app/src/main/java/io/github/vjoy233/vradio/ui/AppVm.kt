@@ -1289,7 +1289,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         syncMsg.value = syncFailureMessage(e.message ?: "网络错误", java.io.File(ctx.filesDir, "full-sync.pending").exists())
         toast(syncMsg.value)
       }
-      finally { refreshLightUnknown(); syncBusy.value = false }
+      finally { finishSyncState({ refreshLightUnknown() }) { syncBusy.value = false } }
     }
   }
 

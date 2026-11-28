@@ -13,6 +13,7 @@ import io.github.vjoy233.vradio.check.CheckStream
 import io.github.vjoy233.vradio.check.RawHttp
 import io.github.vjoy233.vradio.ui.lightUpdateMessage
 import io.github.vjoy233.vradio.ui.syncFailureMessage
+import io.github.vjoy233.vradio.ui.finishSyncState
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -95,6 +96,15 @@ class LightUpdateTest {
     assertFalse(SyncBarrier.acknowledge(dir, second) { throw java.io.IOException("fail") })
     assertEquals(second, lu.unknownNotice())
     assertTrue(lu.acknowledgeUnknown(second)); assertNull(lu.unknownNotice())
+  }
+
+  @Test fun 刷新失败和取消均释放同步忙态() = runBlocking {
+    for (failure in listOf(IllegalStateException("fail"), kotlinx.coroutines.CancellationException("cancel"))) {
+      var busy = true
+      val result = runCatching { finishSyncState({ throw failure }) { busy = false } }
+      assertTrue(result.isFailure)
+      assertFalse(busy)
+    }
   }
 
   @Test fun 多告警部分删除失败可重新读取并确认() = runBlocking {

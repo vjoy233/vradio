@@ -5,7 +5,7 @@ const { boot } = require('./harness/api-client');
 
 async function main() {
   const denied = ['::ffff:7f00:1', '0:0:0:0:0:ffff:127.0.0.1', 'fe80::1%lo0', '::ffff:127.0.0.1%eth0', '::ffff:a00:1', '::ffff:6440:1', '::ffff:a9fe:1', '::ffff:c0a8:1', '::ffff:ac10:1', '::ffff:0:1', '::1', '::', 'fc00::1', 'fdff::1', 'fe80::1', 'febf::1'];
-  // 下列嵌入 IPv4 的形式不是 mapped，沿用现有 IPv6 策略；放行不表示网络一定可达。
+  // 含 mapped 公网地址和非 mapped 嵌入形式；后者沿用现有策略，放行不表示网络一定可达。
   const allowed = ['::ffff:808:808', '::ffff:6440:0'.replace('6440', '643f'), '::ffff:ac20:1', '::ffff:0:7f00:1', '::7f00:1', '64:ff9b::7f00:1', '2002:7f00:1::', '2001:4860:4860::8888', 'fec0::1'];
   for (const ip of denied) assert.strictEqual(safeTarget('http://[' + ip + ']/'), null, ip);
   for (const ip of allowed) assert.ok(safeTarget('http://[' + ip + ']/'), ip);

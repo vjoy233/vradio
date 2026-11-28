@@ -105,9 +105,14 @@ function tryUrl(u, base) { try { return new URL(u, base).href; } catch (_) { ret
 function guardLookup(host, opts, cb) {
   dns.lookup(host, opts, (err, ...rest) => {
     if (err) return cb(err);
-    const bad = (opts && opts.all) ? rest[0].some(x => isPrivateIp(x.address)) : isPrivateIp(rest[0]);
-    if (bad) return cb(new Error('目标解析到内网/环回地址: ' + host));
-    cb(null, ...rest);
+    try {
+      const bad = (opts && opts.all) ? rest[0].some(x => isPrivateIp(x.address)) : isPrivateIp(rest[0]);
+      if (bad) return cb(new Error('目标解析到内网/环回地址: ' + host));
+      cb(null, ...rest);
+    } catch (_) {
+      // DNS 返回畸形地址（如带 zone ID）也必须 fail closed，不能逃出 lookup 回调杀进程。
+      cb(new Error('目标解析地址非法: ' + host));
+    }
   });
 }
 

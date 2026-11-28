@@ -9,6 +9,14 @@ async function main() {
   for (const ip of denied) assert.strictEqual(safeTarget('http://[' + ip + ']/'), null, ip);
   for (const ip of allowed) assert.ok(safeTarget('http://[' + ip + ']/'), ip);
   for (const ip of ['100.64.0.1', '127.0.0.1', '10.0.0.1']) assert.strictEqual(safeTarget('http://' + ip), null, ip);
+  // 畸形 DNS 地址不得让 lookup 回调抛出进程级异常，必须 fail closed。
+  const malformed = await new Promise(resolve => {
+    const originalLookup = dns.lookup;
+    dns.lookup = (host, opts, cb) => cb(null, 'fe80::1%lo0', 6);
+    guardLookup('fixture.invalid', {}, e => resolve(e && /非法|内网/.test(e.message)));
+    dns.lookup = originalLookup;
+  });
+  assert.strictEqual(malformed, true, 'malformed DNS result must be rejected');
   // 模拟 DNS 的地址结果（不放行 guard），逐一核对连接级和字面量策略。
   const original = dns.lookup;
   try {

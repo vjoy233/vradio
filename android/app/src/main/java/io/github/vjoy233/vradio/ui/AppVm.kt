@@ -1302,7 +1302,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         val before = lib.favs.mapNotNull { f -> runCatching { lib.resolve(f.k) }.getOrNull()?.let { f to it } }
         val d = withContext(Dispatchers.IO) { engine.run(lib.mainText) }
         if (!d.ok) {
-          syncMsg.value = "同步失败：合并结果异常，已保留原列表"; toast(syncMsg.value); return@launch
+          syncMsg.value = syncAbortedMessage(d.oldBarrier); toast(syncMsg.value); return@launch
         }
         val texts = withContext(Dispatchers.IO) { light.radioText() to light.logosText() }
         texts.first?.let { lib.mainText = it }
@@ -1321,7 +1321,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         pointGone(before)
         if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4
       } catch (e: Exception) {
-        syncMsg.value = syncFailureMessage(e.message ?: "网络错误", java.io.File(ctx.filesDir, "full-sync.pending").exists())
+        syncMsg.value = syncFailureMessage(e, java.io.File(ctx.filesDir, "full-sync.pending").exists())
         toast(syncMsg.value)
       }
       finally { refreshLogoRetry(); syncBusy.value = false }

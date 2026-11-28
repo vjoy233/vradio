@@ -13,6 +13,7 @@ import io.github.vjoy233.vradio.check.CheckStream
 import io.github.vjoy233.vradio.check.RawHttp
 import io.github.vjoy233.vradio.ui.lightUpdateMessage
 import io.github.vjoy233.vradio.ui.syncFailureMessage
+import io.github.vjoy233.vradio.ui.syncAbortedMessage
 import io.github.vjoy233.vradio.ui.logoRetryNotice
 import io.github.vjoy233.vradio.ui.metadataUnavailable
 import kotlinx.coroutines.runBlocking
@@ -718,6 +719,25 @@ class LightUpdateTest {
     assertEquals(old, File(dir, "radio.txt").readText())
     assertEquals("old-stamp", File(dir, "stamp.json").readText())
     assertFalse(SyncBarrier.active(dir))
+    assertEquals("同步未完成：${failure!!.message}", syncFailureMessage(failure as Exception, false))
+
+    // 旧屏障来自先前中断：本轮超限前未写入，旧屏障及轻更新阻断必须保留。
+    val marker = File(dir, "full-sync.pending")
+    marker.writeText("old-barrier")
+    val blocked = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) }.exceptionOrNull()!!
+    val message = syncFailureMessage(blocked as Exception, SyncBarrier.active(dir))
+    assertTrue(message.contains("未开始写入资产"))
+    assertTrue(message.contains("之前的同步屏障仍保留"))
+    assertTrue(message.contains("轻更新仍被阻止"))
+    assertTrue(message.contains("之前的数据可能已部分写入"))
+    assertTrue(message.contains("重启应用以载入磁盘数据"))
+    assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
+    assertEquals("old-barrier", marker.readText())
+    assertEquals(old, File(dir, "radio.txt").readText())
+    assertEquals("old-stamp", File(dir, "stamp.json").readText())
+    val blockedLight = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
+    assertNull(blockedLight.check("2026-10-01T00:00:00Z"))
+    SyncBarrier.finish(dir)
     val withinDir = tmp.newFolder()
     File(withinDir, "radio.txt").writeText(old)
     val withinSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to radio(1310))), 0), CheckStream(raw), withinDir).run(old)
@@ -726,6 +746,31 @@ class LightUpdateTest {
     val sameSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to old)), 0), CheckStream(raw), dir).run(old)
     assertTrue(sameSync.ok)
     assertTrue(sameSync.addedCheck.isEmpty())
+  }
+
+  @Test fun 合并不足下限旧屏障提示且保留() = runBlocking {
+    val dir = tmp.newFolder()
+    val old = "华语音乐,#genre#\r\n台,http://radio/1.mp3\r\n"
+    File(dir, "radio.txt").writeText(old)
+    val raw = object : RawHttp {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
+    }
+    val engine = SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir)
+    val plain = engine.run(old)
+    assertFalse(plain.ok); assertFalse(plain.oldBarrier)
+    assertEquals("同步失败：合并结果异常，已保留原列表", syncAbortedMessage(plain.oldBarrier))
+    val marker = File(dir, "full-sync.pending"); marker.writeText("old-barrier")
+    val blocked = engine.run(old)
+    assertFalse(blocked.ok); assertTrue(blocked.oldBarrier)
+    val message = syncAbortedMessage(blocked.oldBarrier)
+    assertTrue(message.contains("本次未开始写入资产"))
+    assertTrue(message.contains("之前的同步屏障仍保留"))
+    assertTrue(message.contains("轻更新仍被阻止"))
+    assertTrue(message.contains("之前的数据可能已部分写入"))
+    assertTrue(message.contains("重启应用以载入磁盘数据"))
+    assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
+    assertEquals("old-barrier", marker.readText()); assertEquals(old, File(dir, "radio.txt").readText())
+    assertNull(LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir).check("2026-10-01T00:00:00Z"))
   }
 
   @Test fun 元数据可用需解析成功且见证通过() {

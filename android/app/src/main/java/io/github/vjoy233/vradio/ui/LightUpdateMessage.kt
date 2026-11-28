@@ -1,6 +1,7 @@
 package io.github.vjoy233.vradio.ui
 
 import io.github.vjoy233.vradio.sync.LightUpdate
+import io.github.vjoy233.vradio.sync.AddedCheckLimitException
 
 /** 主库已写入不代表其他资产提交成功；逐项报告，避免把部分成功描述成回滚。 */
 fun lightUpdateMessage(r: LightUpdate.Result, metaBound: Boolean): String {
@@ -48,6 +49,15 @@ fun lightUpdateMessage(r: LightUpdate.Result, metaBound: Boolean): String {
 /** 仅存在同步屏障时提示可能的内存/磁盘差异和恢复路径。 */
 fun syncFailureMessage(why: String, barrier: Boolean): String =
   "同步未完成：$why" + if (barrier) "；数据可能已部分写入，请重启应用以载入磁盘数据，再重新执行端内同步" else ""
+
+fun syncFailureMessage(error: Exception, barrier: Boolean): String =
+  if (error is AddedCheckLimitException && error.oldBarrier)
+    "同步未完成：${error.message}；之前的同步屏障仍保留，轻更新仍被阻止；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
+  else syncFailureMessage(error.message ?: "网络错误", barrier)
+
+fun syncAbortedMessage(barrier: Boolean): String =
+  if (barrier) "同步失败：合并结果异常，本次未开始写入资产；之前的同步屏障仍保留，轻更新仍被阻止；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
+  else "同步失败：合并结果异常，已保留原列表"
 
 fun logoRetryNotice(pending: Boolean): String =
   if (pending) "台标可能仍需更新；可重新执行端内同步修复台标" else ""

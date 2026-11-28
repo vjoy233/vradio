@@ -289,7 +289,7 @@ fun SourceDetailSheet(
             Text("建议：${diagnosticSuggestion(diag.code, diag.httpStatus)}",
               fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
           } else {
-            Text("未诊断（点下方「诊断全部源」）", fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
+            Text("未诊断（点下方「重测全部启用源」）", fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
           }
           // 动作行（§5.7 c 动作密度）：主操作位只渲染「播放/重播」，复制/禁用·取消禁用/上下移收进行末
           // 「更多」菜单；可见性仍由 sourceRowActs 纯函数拼装（JVM 直测件 CfgSourceLifecycleTest 不动），
@@ -316,7 +316,7 @@ fun SourceDetailSheet(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         if (checking) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = pal.acc)
-        Text(if (checking) "诊断中…（最长约 5 秒/源）" else "诊断全部源（${station.effOrder().size} 条启用）",
+        Text(if (checking) "诊断中…（最长约 5 秒/源）" else "重测全部启用源（${station.effOrder().size} 条）",
           fontSize = 13.sp, color = pal.acc, fontWeight = FontWeight.Medium)
       }
       // 恢复默认两动作（B1 拆分，彼此独立）
@@ -324,7 +324,7 @@ fun SourceDetailSheet(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.RestoreDefault) }
           .padding(vertical = 8.dp, horizontal = 4.dp),
-      ) { Text("↺ 恢复默认播放源（清源记忆，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
+      ) { Text("清除成功源记忆（不重播，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
       if (station.mo != null) Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.ResetOrder) }

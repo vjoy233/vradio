@@ -980,10 +980,9 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     when (act) {
       is SourceAction.Move -> runCatching { lib.srcMove(s, act.index, act.up) }
       is SourceAction.ToggleDisable -> runCatching { lib.srcDisabledToggle(s, act.index) }
-      SourceAction.RestoreDefault -> {                          // 恢复默认播放源（清 srcmem2；正在听则按链重播）
+      SourceAction.RestoreDefault -> {                          // 仅清成功源记忆，不打断当前播放
         val had = PlayerHolder.forgetSrcOf(s)
-        if (cur.station?.key == s.key) startPlay(s)
-        setStatus(if (had) "已恢复默认播放源（人工顺序与禁用保留）" else "本无源记忆，按默认序处理")
+        setStatus(if (had) "已清除成功源记忆（人工顺序与禁用保留）" else "本无成功源记忆")
       }
       SourceAction.ResetOrder -> {                              // 撤销人工源排序（恢复同步原始顺序；禁用/追加源保留）
         runCatching { lib.srcOrderReset(s) }

@@ -180,8 +180,9 @@ object Backup {
      四步覆盖（Store → my-radio → 质量 sidecar → 收听统计 sidecar，与 Web BackupV3.commitImport 同序）+
      任一步失败整体回滚（§13.2-5：不允许 Store 已恢复而 sidecar 半恢复）。协作方函数注入：AppVm 传
      Store/MyRadio/QualityStore/ListenSidecar 真实现；JVM 测试传 fake（断言 sidecar 实际写入 / 失败触发
-     四件回滚 / 回滚顺序）。返回 null = 成功，否则失败原因（调用方 toast 拼前缀「导入失败：…已回滚到导入前
-     状态」）。快照四件由调用方在提交前自持。 */
+     四件回滚 / 回滚顺序）。返回 null = 成功，否则失败原因。部分回滚结果未检查，不能声称全部回滚成功。
+     快照四件由调用方在提交前自持。 */
+  fun importFailureMessage(error: String): String = "导入失败：$error；已尝试回滚，请检查数据状态"
   class ImportIO(
     val applyStore: () -> Boolean,       // Store.applyAllChecked(导入 data)——落盘失败可感知（AIbot 三轮 P1-2）
     val rollbackStore: () -> Boolean,    // Store.applyAllChecked(快照)；false = 回滚仅内存（重启可能残留导入数据，须如实报告）

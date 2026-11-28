@@ -242,6 +242,15 @@ class BackupV3Test {
     Store.set(C.K_VOL, "30")                               // set 吞失败路径不受影响（内存态仍在）
     assertFalse(Store.applyAllChecked(mapOf(C.K_VOL to "90")))
     assertEquals("90", Store.get(C.K_VOL))                 // 内存已应用（内存态 = 全部）——false 只是把磁盘写失败上报给事务
+    val snap = Store.snapshot()
+    val err = Backup.commitImport(mapOf(C.K_VOL to "40"), null, null, Backup.ImportIO(
+      { Store.applyAllChecked(mapOf(C.K_VOL to "40")) }, { Store.applyAllChecked(snap) },
+      { true }, {}, { true }, { true }))
+    assertEquals("90", Store.get(C.K_VOL))                  // 真实回滚只恢复内存，磁盘写入仍失败
+    assertEquals("导入失败：主数据持久化失败（store.json 写入失败）；回滚也仅写入内存，重启后请重新导入；已尝试回滚，请检查数据状态",
+      Backup.importFailureMessage(err!!))
+    assertEquals("导入失败：质量 sidecar 恢复失败；已尝试回滚，请检查数据状态",
+      Backup.importFailureMessage("质量 sidecar 恢复失败"))
     Store.init(dir)                                        // 恢复正常目录（不污染其它用例）
     assertTrue(Store.applyAllChecked(mapOf(C.K_VOL to "90")))
   }

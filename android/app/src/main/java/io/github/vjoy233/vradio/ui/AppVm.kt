@@ -1529,7 +1529,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
               lib.myText = myRadio.readText()
               e
             }
-            if (err != null) { toast("导入失败：$err，已回滚到导入前状态"); return@launch }
+            if (err != null) { toast(Backup.importFailureMessage(err)); return@launch }
             // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
             // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
             freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))

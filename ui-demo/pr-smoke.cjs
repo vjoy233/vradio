@@ -204,17 +204,16 @@ async function run(chromium) {
     check('D-focus1 打开后焦点进入关闭按钮', await page.evaluate(() => document.activeElement === document.getElementById('discClose')));
     await page.click('#discClose');
     check('D-close1 关闭按钮保留筛选', await page.evaluate(p => document.getElementById('discovery').hidden && App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword, prior));
-    check('D-focus2 关闭后焦点回到可见稳定元素', await page.evaluate(() => {
-      const ae = document.activeElement;
-      return ae !== document.getElementById('discClose') && ae !== document.getElementById('discBtn') && (!ae || ae === document.body || ae.offsetParent !== null);
-    }));
+    check('D-focus2 侧栏关闭后焦点回到搜索框', await page.evaluate(() => document.activeElement === document.getElementById('q')));
     await page.click('#sideMore'); await page.click('#discBtn'); await page.waitForSelector('#discBody .discrow');
     await page.keyboard.press('Escape');
     check('D-close2 Escape 关闭并保留筛选', await page.evaluate(p => document.getElementById('discovery').hidden && App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword, prior));
-    check('D-focus3 Escape 后焦点回到可见稳定元素', await page.evaluate(() => {
-      const ae = document.activeElement;
-      return ae !== document.getElementById('discClose') && ae !== document.getElementById('discBtn') && (!ae || ae === document.body || ae.offsetParent !== null);
-    }));
+    check('D-focus3 侧栏 Escape 后焦点回到搜索框', await page.evaluate(() => document.activeElement === document.getElementById('q')));
+    // 模拟非侧栏可见入口调用，关闭后必须归还实际入口，而非一律退回搜索框。
+    await page.evaluate(() => { document.getElementById('themeBtn').focus(); App.openDiscovery(); });
+    await page.waitForSelector('#discBody .discrow');
+    await page.click('#discClose');
+    check('D-focus4 可见非侧栏入口获返焦', await page.evaluate(() => document.activeElement === document.getElementById('themeBtn')));
     await page.click('#sideMore'); await page.click('#discBtn'); await page.waitForSelector('#discBody .discrow');
     const disc = await page.evaluate(() => {
       const k = document.querySelector('#discBody .discrow').dataset.k;

@@ -18,8 +18,8 @@ internal object SyncBarrier {
     if (!marker.isFile) throw IOException("端内同步屏障写入失败")
   }
   // 调用方须持有 mutex：先持久记录未知状态，再丢弃旧重试意图。每次新事件换 token。
-  fun notice(dir: File): String? {
-    val names = dir.list() ?: return "不可读取"
+  fun notice(dir: File, list: (File) -> Array<String>? = { it.list() }): String? {
+    val names = runCatching { list(dir) }.getOrNull() ?: return "不可读取"
     return names.filter { it.matches(Regex("light-update-unknown-[0-9a-f-]{36}")) }.sorted().takeIf { it.isNotEmpty() }?.joinToString(",")
   }
   fun acknowledge(dir: File, token: String, delete: (File) -> Boolean = { it.delete() }): Boolean {

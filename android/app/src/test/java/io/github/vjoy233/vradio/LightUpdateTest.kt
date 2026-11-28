@@ -92,6 +92,50 @@ class LightUpdateTest {
     assertTrue(lu.acknowledgeUnknown(second)); assertNull(lu.unknownNotice())
   }
 
+  @Test fun 多告警部分删除失败可重新读取并确认() = runBlocking {
+    val dir = tmp.newFolder()
+    val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
+    repeat(2) {
+      java.io.File(dir, "light-update.pending").writeText("pending")
+      SyncBarrier.begin(dir); SyncBarrier.finish(dir)
+    }
+    val old = lu.unknownNotice()!!
+    assertEquals(2, old.split(",").size)
+    var calls = 0
+    assertFalse(SyncBarrier.acknowledge(dir, old) { f -> if (++calls == 1) f.delete() else false })
+    val remaining = lu.unknownNotice()!!
+    assertEquals(1, remaining.split(",").size)
+    assertFalse(lu.acknowledgeUnknown(old))
+    assertTrue(lu.acknowledgeUnknown(remaining))
+    assertNull(lu.unknownNotice())
+  }
+
+  @Test fun 无法列目录保守显示且不可确认() = runBlocking {
+    val dir = java.io.File(tmp.root, "不存在")
+    val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
+    assertEquals("不可读取", lu.unknownNotice())
+    assertFalse(lu.acknowledgeUnknown("不可读取"))
+    assertEquals("不可读取", SyncBarrier.notice(tmp.root) { throw SecurityException("拒绝访问") })
+  }
+
+  @Test fun 告警写后崩溃恢复不得丢旧告警() = runBlocking {
+    val dir = tmp.newFolder()
+    val lu = LightUpdate(Gh(FakeHttp(emptyMap())), dir)
+    java.io.File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir)
+    // 在告警已持久写入但旧意图尚未删除时模拟进程中断。
+    assertTrue(runCatching { SyncBarrier.finish(dir, delete = { throw java.io.IOException("模拟中断") }) }.isFailure)
+    val before = lu.unknownNotice()!!
+    assertTrue(SyncBarrier.active(dir))
+    assertTrue(java.io.File(dir, "light-update.pending").exists())
+    assertFalse(lu.acknowledgeUnknown(before))
+    SyncBarrier.finish(dir)
+    val after = LightUpdate(Gh(FakeHttp(emptyMap())), dir).unknownNotice()!!
+    assertTrue(after.split(",").contains(before))
+    assertFalse(lu.acknowledgeUnknown(before))
+    assertTrue(lu.acknowledgeUnknown(after))
+  }
+
   @Test fun 告警写失败保留同步屏障和旧重试意图() {
     val dir = tmp.newFolder()
     java.io.File(dir, "light-update.pending").writeText("pending")

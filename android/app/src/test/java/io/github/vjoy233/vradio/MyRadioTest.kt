@@ -1,6 +1,7 @@
 package io.github.vjoy233.vradio
 
 import io.github.vjoy233.vradio.data.MyRadio
+import io.github.vjoy233.vradio.data.Backup
 import io.github.vjoy233.vradio.data.SafeTarget
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -19,6 +20,39 @@ class MyRadioTest {
 
   @Before fun setup() { dir = createTempDirectory("vradio-myradio").toFile(); mr = MyRadio(dir) }
   @After fun teardown() { dir.deleteRecursively() }
+
+  @Test fun importSnapshotPrecedesAllWritesAndRestoresExistence() {
+    val file = File(dir, "my-radio.txt")
+    var writes = 0
+    fun run(my: List<String>?, failQuality: Boolean): String? = mr.withImportSnapshot(my) { old ->
+      Backup.commitImport(emptyMap(), my, null, Backup.ImportIO(
+        { writes++; true }, { writes++; true },
+        { writes++; my == null || mr.replace(my.joinToString("\n")) },
+        { if (old != null) mr.restoreImport(old) },
+        { writes++; !failQuality }, { writes++; true }
+      ))
+    }
+    // 真正的读取失败：目标是目录，不依赖权限或 mock。
+    assertTrue(file.mkdir())
+    assertTrue(run(listOf("new"), false)!!.contains("快照读取失败"))
+    assertEquals(0, writes)
+    assertTrue(file.isDirectory)
+    // v1 不读取，也不因后续失败而改动 my。
+    assertTrue(run(null, true) != null)
+    assertTrue(file.isDirectory)
+    assertTrue(file.delete())
+    assertTrue(run(listOf("new"), true) != null)
+    assertFalse(file.exists())
+    val original = "原样\n无尾换行"
+    file.writeText(original)
+    assertTrue(run(listOf("new"), true) != null)
+    assertEquals(original, file.readText())
+    file.writeBytes(byteArrayOf(0xc3.toByte(), 0x28))
+    writes = 0
+    assertTrue(run(listOf("new"), false)!!.contains("快照读取失败"))
+    assertEquals(0, writes)
+    assertTrue(file.readBytes().contentEquals(byteArrayOf(0xc3.toByte(), 0x28)))
+  }
 
   @Test fun appendNewCategoryOpensSection() { // 新分类：尾部空行分隔 + 节头 + 行（首写剥掉行首 \r\n），CRLF 收尾
     assertTrue(mr.append("台A", "自建", "http://a.example/live"))

@@ -1506,7 +1506,6 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
             val restoreQ = pay.quality != null && sidecarChoice
             val restoreL = pay.listenStats != null && sidecarChoice
             val snap = Store.snapshot()
-            val myOld = myRadio.readText()
             val qSnap = if (restoreQ) quality.capture() else null
             val qData = if (restoreQ) pay.quality!!.optJSONObject("data") else null
             val lsSnap = if (restoreL) listenSidecar.load() else null   // 旧收听统计快照（磁盘态；回滚经同通道回写）
@@ -1516,20 +1515,23 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
                 val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
                 return listenSidecar.save(ListenStats.trim(st))
               }
-              val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
+              val e = myRadio.withImportSnapshot(pay.my) { myOld -> Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
                 { Store.applyAllChecked(pay.data) },                     // 白名单键写入/缺键 remove；落盘失败可感知（三轮 P1-2）
                 { Store.applyAllChecked(snap) },
                 { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },   // v1 无 my 不动；v2 读 my；v3 读 myRadio
-                { runCatching { myRadio.replace(myOld) } },
+                { if (myOld != null) runCatching { myRadio.restoreImport(myOld) } },
                 { qData == null || quality.replaceImport(qData) },        // sidecar 最后提交（覆盖语义，§13.2-6）
                 { qSnap == null || quality.restore(qSnap) },             // 失败恢复旧 quality 快照（replaceImport 内部已自恢复，此处兜底盘面）
                 { lsData == null || lsApply() },                         // 收听统计四件事务收官（B4）
                 { lsSnap == null || listenSidecar.save(lsSnap) },        // 失败恢复旧统计快照（save 回执失败仅内存不留）
-              ), lsData)
+              ), lsData) }
               lib.myText = myRadio.readText()
               e
             }
-            if (err != null) { toast(Backup.importFailureMessage(err)); return@launch }
+            if (err != null) {
+              toast(if (err.startsWith("个人电台快照读取失败：")) "导入失败：$err；未执行导入写入" else Backup.importFailureMessage(err))
+              return@launch
+            }
             // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
             // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
             freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))

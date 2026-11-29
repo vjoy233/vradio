@@ -15,7 +15,7 @@ assert(boot, 'app boot boundary');
     sb.document.getElementById('discClose').focus = () => {};
     vm.createContext(sb);
     vm.runInContext(features, sb);
-    assert.strictEqual(sb.FEATURES.discoverySidecar, undefined);
+    assert.strictEqual(sb.FEATURES.discoverySidecar, false);
     assert.strictEqual(sb.FEATURES.discovery, true);
     assert.strictEqual(sb.FEATURES.metadataV2, false);
     // 运行时对象也不能代替可信发布门。
@@ -38,7 +38,7 @@ assert(boot, 'app boot boundary');
   }
   const blocked = sandbox({ls:{getItem(){throw Error('disabled');}}});
   vm.createContext(blocked); vm.runInContext(features, blocked);
-  assert.strictEqual(blocked.FEATURES.discoverySidecar, undefined);
+  assert.strictEqual(blocked.FEATURES.discoverySidecar, false);
   assert.strictEqual(blocked.FEATURES.discovery, true);
   console.log('discovery-release-gate: No-Go tests passed');
 })().catch(e => { console.error(e); process.exitCode = 1; });

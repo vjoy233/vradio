@@ -8,7 +8,12 @@ try {
  assert.throws(()=>P.build(mk('https://example.com/a'),['https://example.com/a']));
  assert.throws(()=>P.build({...mk('https://example.com/a'),items:[{name:'x',url:'https://example.com/a',ok:true,code:'NETWORK'}]},[]));
  const a=P.build(mk('https://example.com/a'),[]),b=P.build(mk('https://example.com/b'),[]);
- const first=P.publish(root,a), second=P.publish(root,b);
+ const first=P.publish(root,a);
+ // 成功改名后的 finally 只清理旧 staging 路径，不得删除已发布的哈希目录。
+ assert(fs.statSync(path.join(root,first)).isDirectory());
+ assert(P.readSnapshot(root,first));
+ assert.deepStrictEqual(fs.readdirSync(root).filter(name=>name.startsWith('.publish-')),[]);
+ const second=P.publish(root,b);
  assert.equal(P.load(root).manifest.sha256,second);
  fs.writeFileSync(path.join(root,second,'radio-discovery.json'),'broken');
  assert.equal(P.load(root).manifest.sha256,first);

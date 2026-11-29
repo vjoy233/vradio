@@ -49,7 +49,7 @@ const respond = (req, url) => req.resolve({ ok: true, json: async () => ({ resul
   app.state.stations = [s]; app.detail.stationKey = s.c + '|' + s.n; els.detail.hidden = false;
   s.dU = s.u.slice(); app.detail.results = [{ url: new URL(s.u[0]).href, code: 'FUTURE', ok: false }];
   app.favKeys = () => new Set(); app.favBtn = () => ''; app.dSrcRows = () => ({ dis: [], urls: s.u, order: [0, 1], labels: {} });
-  sb.Player = { getSourceState: () => ({}) }; sb.Store = { get: () => null }; sb.Logos = { visual: () => '' };
+  sb.Player = { getSourceState: () => ({}), getFailureSnapshot: () => null }; sb.Store = { get: () => null }; sb.Logos = { visual: () => '' };
   app.qualityHtml = () => ''; app.cfg = { srcLabels: {} };
   for (const action of ['future_action', 'toString']) {
     sb.diagnosticAction = () => ({ action }); app.renderDetail();

@@ -309,6 +309,7 @@ const bodyData = p => JSON.parse(p.body).data;
     await t.Store.pull(); await drain();
     assert.strictEqual(t.be.calls.length, 0, 'local 模式 flush/pull 一律短路');
     assert.strictEqual(t.sb.localStorage.getItem('radio.vol'), '5', '镜像即全部');
+    assert.strictEqual(t.Store.dirty, false, 'file:// 本地写入不产生 HTTP 重推标记');
   });
   await ok('http 后端 GET reject → boot 吞错留 local，镜像原样', async () => {
     const be = mkBackend(); be.rejectGet = true;
@@ -321,6 +322,40 @@ const bodyData = p => JSON.parse(p.body).data;
     const t = await mkTab({ be, lsSeed: { 'radio.favs': '["m"]' } });
     assert.strictEqual(t.Store.mode, 'local', '响应缺 data 不得进 server 模式（store.js:46）');
     assert.strictEqual(t.spy.n, 0, '不得 apply');
+  });
+  await ok('首次读取失败后的本地改动立即留 dirty，重载恢复先推镜像不回滚', async () => {
+    for (const failure of ['failGet', 'rejectGet']) {
+      const be = mkBackend(); be.data = { 'radio.favs': '["旧服务端"]' }; be[failure] = true;
+      const ls = new FakeLS({ 'radio.favs': '["旧镜像"]', 'radio.baselineProg': '["旧进度"]' });
+      const t = await mkTab({ be, ls });
+      t.Store.set('radio.favs', '["离线新增"]');
+      t.Store.remove('radio.baselineProg');
+      assert.strictEqual(t.Store.dirty, true, '读失败降级后的改动必须立即持久化 dirty');
+      t.clock.tick(300); await drain();
+      assert.strictEqual(be.posts().length, 0, '未知服务端状态不直接提交');
+      be[failure] = false;
+      const next = await mkTab({ be, ls });
+      assert.strictEqual(next.Store.get('radio.favs'), '["离线新增"]');
+      assert.strictEqual(be.data['radio.favs'], '["离线新增"]');
+      assert.strictEqual(next.Store.get('radio.baselineProg'), null);
+      assert.strictEqual(next.Store.dirty, false, '重推成功后才清 dirty');
+    }
+  });
+  await ok('首次读取失败后的独立 remove 也立即留 dirty', async () => {
+    const be = mkBackend(); be.failGet = true;
+    const t = await mkTab({ be, lsSeed: { 'radio.baselineProg': '["旧进度"]' } });
+    t.Store.remove('radio.baselineProg');
+    assert.strictEqual(t.Store.dirty, true);
+    assert.strictEqual(t.Store.get('radio.baselineProg'), null);
+  });
+  await ok('首次读取失败但没有本地写入，恢复后仍以后端为准', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["后端新值"]' }; be.failGet = true;
+    const t = await mkTab({ be, lsSeed: { 'radio.favs': '["旧镜像"]' } });
+    assert.strictEqual(t.Store.dirty, false, '不能仅因读取失败就把旧镜像认作新改动');
+    be.failGet = false;
+    await t.Store.boot(); await drain();
+    assert.strictEqual(t.Store.get('radio.favs'), '["后端新值"]');
+    assert.strictEqual(be.posts().length, 0, '无改动不覆盖后端');
   });
   await ok('BroadcastChannel 创建失败 → init 容错 bc=null，flush 照常成功（store.js:25-27）', async () => {
     const t = await mkTab({ bcBroken: true });

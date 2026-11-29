@@ -106,5 +106,23 @@ ok('纯函数：Node 直跑无 DOM/网络依赖（不产生网络请求）', () 
   assert.ok(d && d.groups);
 });
 
+ok('发现组实际渲染累计稳定性及最近观测有效提示（含无数据态）', () => {
+  const fs = require('fs'), vm = require('vm');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  const m = src.match(/\nApp\.boot\(\);\s*$/) || src.match(/\nif \(typeof document !== 'undefined'\) App\.boot\(\);[\s\S]*$/);
+  assert.ok(m);
+  const body = {}, sb = { console, document: { getElementById: () => body },
+    QualityStore: { summary: () => qa({ stability: 'good', directCount: 1 }) }, Player: {} };
+  vm.createContext(sb); vm.runInContext(src.slice(0, m.index) + '\nthis.App = App;', sb);
+  const app = sb.App; app.state.stations = [{ c: '分类', n: '电台', u: ['https://s/live'] }];
+  app.cfg = { hideC: {} }; app.recents = []; app.revives = new Map();
+  app.renderDiscovery();
+  assert.ok(body.innerHTML.includes('累计稳定性 good 且有直流源（最近观测仍有效）'));
+  assert.ok(!body.innerHTML.includes('近 30 天稳定性'));
+  sb.QualityStore.summary = () => null; app.renderDiscovery();
+  assert.ok(body.innerHTML.includes('累计稳定性 good 且有直流源（最近观测仍有效）'));
+  assert.ok(body.innerHTML.includes('暂无质量数据'));
+});
+
 console.log(`\n${pass} 通过，${fail} 失败`);
 process.exit(fail ? 1 : 0);

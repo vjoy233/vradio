@@ -109,7 +109,7 @@ ok('纯函数：Node 直跑无 DOM/网络依赖（不产生网络请求）', () 
 
 ok('稳定直连文案保守，不虚称滚动时间窗口', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
-  assert(source.includes("['stable', '稳定直连', '最近 30 天有观察，累计质量评级良好且有直流源']"));
+  assert(source.includes("['stable', '稳定直连', '累计质量评级良好且有直流源']"));
   assert(!source.includes('近 30 天稳定性 good 且有直流源'));
 });
 
@@ -174,13 +174,13 @@ ok('发现组实际渲染累计稳定性及最近观测有效提示（含无数�
   const app = sb.App; app.state.stations = [{ c: '分类', n: '电台', u: ['https://s/live'] }];
   app.cfg = { hideC: {} }; app.recents = []; app.revives = new Map();
   app.renderDiscovery();
-  assert.ok(body.innerHTML.includes('最近 30 天有观察，累计质量评级良好且有直流源'));
+  assert.ok(body.innerHTML.includes('累计质量评级良好且有直流源'));
   assert.ok(!body.innerHTML.includes('近 30 天稳定性'));
   assert.ok(body.innerHTML.includes('稳定直连'));
   assert.ok(body.innerHTML.includes('电台'));
   assert.ok(!body.innerHTML.includes('暂无质量数据'));
   sb.QualityStore.summary = () => null; app.renderDiscovery();
-  assert.ok(body.innerHTML.includes('最近 30 天有观察，累计质量评级良好且有直流源'));
+  assert.ok(body.innerHTML.includes('累计质量评级良好且有直流源'));
   assert.ok(body.innerHTML.includes('暂无质量数据'));
 });
 

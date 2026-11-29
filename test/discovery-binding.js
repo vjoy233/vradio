@@ -35,7 +35,7 @@ global.fetch = async p => ({ok:true,text:async () => p.startsWith('sync-manifest
   App.state.stations = [{c:'分类', n:'测试', u:['https://example.com/']}];
   App.cfg = {hideC:{}}; App.recents = []; App.revives = new Map();
   App.renderDiscovery();
-  assert(els.discBody.innerHTML.includes('最近 30 天有观察，累计质量评级良好且有直流源'));
+  assert(els.discBody.innerHTML.includes('累计质量评级良好且有直流源'));
   assert(!els.discBody.innerHTML.includes('近 30 天稳定性 good'));
   console.log('发现 meta 同批绑定、混态及异步换代通过');
 })().catch(e => { console.error(e); process.exitCode = 1; });

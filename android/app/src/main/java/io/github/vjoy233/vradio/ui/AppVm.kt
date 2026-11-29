@@ -219,6 +219,13 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   /* ---------- 进行态/结果文案 ---------- */
   val healthBusy = MutableStateFlow(false); val healthProg = MutableStateFlow(""); val healthResult = MutableStateFlow("")
   val updateBusy = MutableStateFlow(false); val updateMsg = MutableStateFlow("")
+  val lightUnknown = MutableStateFlow<String?>(null)
+  private suspend fun refreshLightUnknown() { lightUnknown.value = withContext(Dispatchers.IO) { light.unknownNotice() } }
+  fun acknowledgeLightUnknown(token: String) { viewModelScope.launch {
+    val ok = withContext(Dispatchers.IO) { light.acknowledgeUnknown(token) }
+    refreshLightUnknown()
+    if (!ok) toast("告警未清除，请重新检查后重试")
+  } }
   val syncBusy = MutableStateFlow(false); val syncMsg = MutableStateFlow("")
   val logoRetryPending = MutableStateFlow(false)
   private fun refreshLogoRetry() { logoRetryPending.value = io.github.vjoy233.vradio.sync.SyncBarrier.logoRetryPending(ctx.filesDir) }
@@ -423,6 +430,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         while (true) { delay(30_000); runCatching { flushStats() } }
       }
     }
+    viewModelScope.launch { refreshLightUnknown() }
     viewModelScope.launch(Dispatchers.IO) { boot() }
     // B5：Widget 状态推送（与 PlaybackService 侧收集生命周期互补，onUi 幂等去重不双刷）
     viewModelScope.launch { PlayerHolder.ui.collect { WidgetPush.onUi(ctx, it) } }
@@ -1333,7 +1341,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         syncMsg.value = syncFailureMessage(e.message ?: "网络错误", java.io.File(ctx.filesDir, "full-sync.pending").exists())
         toast(syncMsg.value)
       }
-      finally { refreshLogoRetry(); syncBusy.value = false }
+      finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry() } finally { syncBusy.value = false } } }
     }
   }
 

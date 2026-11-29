@@ -164,6 +164,12 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
       addedCheck, metaChanged, metaStatus == MetaStatus.INVALID, logosStatus, logosFileState, metaStatus, cleanup, stampWritten, stampState, retryPending)
   }
 
+  /** 告警与同步写入共用锁；确认只关闭提示，不代表数据已恢复。 */
+  suspend fun unknownNotice(): String? = SyncBarrier.mutex.withLock { SyncBarrier.notice(filesDir) }
+  suspend fun acknowledgeUnknown(token: String): Boolean = SyncBarrier.mutex.withLock {
+    SyncBarrier.acknowledge(filesDir, token)
+  }
+
   /** filesDir 副本读取；null=从未更新（用 assets 打包件）。 */
   fun radioText(): String? = read(File(filesDir, "radio.txt"))
   fun logosText(): String? = read(File(filesDir, "logos.txt"))

@@ -92,6 +92,8 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
   val manualRun by vm.manualRun.collectAsState()
   val updateBusy by vm.updateBusy.collectAsState()
   val updateMsg by vm.updateMsg.collectAsState()
+  val lightUnknown by vm.lightUnknown.collectAsState()
+  var confirmUnknown by remember { mutableStateOf<String?>(null) }
   val syncBusy by vm.syncBusy.collectAsState()
   val syncMsg by vm.syncMsg.collectAsState()
   val logoRetryPending by vm.logoRetryPending.collectAsState()
@@ -134,6 +136,11 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
     ConfirmDialog("确认导入", msg, onOk = { vm.applyConfirmed() }, onDismiss = { vm.cancelConfirm() },
       checkLabel = if (impHasQ) "恢复备份内 sidecar（质量/收听统计，将覆盖本机对应数据）" else null,   // 默认不勾 = 保留本机（AIbot 三轮 P1-3；B4 双 sidecar 一勾整体覆盖）
       checked = impSc, onCheckedChange = { vm.impSidecar.value = it })
+  }
+
+  confirmUnknown?.let { token ->
+    ConfirmDialog("确认清除告警", "请先检查本地数据。确认仅清除此提示，不表示旧轻更新数据已恢复。",
+      onOk = { confirmUnknown = null; vm.acknowledgeLightUnknown(token) }, onDismiss = { confirmUnknown = null })
   }
 
   Column(Modifier.fillMaxSize().background(pal.bg).statusBarsPadding()) {
@@ -190,6 +197,10 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
                 }
                 if (healthProg.isNotEmpty()) Info(healthProg)
                 if (healthResult.isNotEmpty()) Info(healthResult)
+                lightUnknown?.let { token ->
+                  ItemTitle("旧轻更新状态未知", "端内同步接管了未完成的轻更新；相关文件状态可能未知。请检查本地数据，确认只清除提示，不代表恢复。")
+                  OutlinedButton(onClick = { confirmUnknown = token }, modifier = Modifier.fillMaxWidth()) { Text("检查后清除告警") }
+                }
                 ItemTitle("检查数据更新", "从 GitHub 主仓拉取最新 radio.txt / logos.txt（轻量快通道）")
                 Button(onClick = { vm.checkUpdate() }, enabled = !updateBusy, modifier = Modifier.fillMaxWidth()) {
                   Text(if (updateBusy) "检查中…" else "检查更新")

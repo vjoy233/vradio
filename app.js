@@ -27,6 +27,8 @@ function stableStr(v) { // 键序无关的稳定序列化（rebind 前后快照�
   return JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)) ? // 输出——语义相同仅键序不同 = 等价，不触发落盘
     Object.keys(x).sort().reduce((o, key) => { o[key] = x[key]; return o; }, {}) : x);
 }
+// C3 仍为 No-Go：不能由本地开发开关或运行时 FEATURES 改写发布门。
+const trustedC3Release = false;
 const SRC_CAP = 6; // 每台最终源集合统一封顶（plan §5.4「每台最多 6 条」，review P1：装配 applyCfg 收口、
                    // 详情/批量诊断同口径；Android 侧 C.SRC_TOTAL_CAP 镜像，双端不漂移）
 
@@ -2176,13 +2178,13 @@ const App = {
     $('discBody').innerHTML = '<div class="empty">正在生成推荐…</div>';
     $('discClose').focus();
     if (!this.metaCache) this.metaCache = await this.loadMeta(); // 懒加载一次（radio-meta.json 静态文件，非 dotfile/data 段天然可 GET）
-    if (FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
+    if (trustedC3Release && !this.discoverySidecar && window.DiscoverySidecar) {
       const rows = await DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots');
       if (rows === null) $('status').textContent = '当前页面缺少安全校验能力，精选候选不可用；请使用 localhost 或 HTTPS';
       else if (rows.length) this.discoverySidecar = rows;
     }
     this.renderDiscovery();
-    if (FEATURES.discoverySidecar && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
+    if (trustedC3Release && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
   },
   async loadMeta() { // file://：meta 无经典 script 包装不可读 → null（「最近新增」为空，其余组不受影响）
     if (!location.protocol.startsWith('http')) return null;
@@ -2195,6 +2197,7 @@ const App = {
     if (b && b.focus) b.focus();
   },
   renderDiscoverySidecar() {
+    if (!trustedC3Release) return;
     const host = $('discBody'); if (!host) return;
     const rows = this.discoverySidecar || [];
     const html = '<div class="dsec"><b>精选候选（需手动加入）</b><span class="srcs">独立来源，来源信息仅格式校验，未验证真实性</span></div>' + rows.slice(0, 300).map((r, i) => `<button type="button" class="btn mbtn discrow" data-sidecar="${i}"><span class="dn">${this.esc(r.name)}</span><span class="badge">${this.esc(r.genre || '精选')}</span><span class="srcs">探活并加入个人电台</span></button>`).join('');
@@ -2202,6 +2205,7 @@ const App = {
     host.querySelectorAll('[data-sidecar]').forEach(b => b.onclick = () => this.addDiscoveryStation(rows[+b.dataset.sidecar]));
   },
   async addDiscoveryStation(r) {
+    if (!trustedC3Release) return;
     let u;
     try { u = new URL(r && r.url); } catch (_) { return; }
     // 仅作前端纵深校验；后端 safeTarget + guardLookup 仍是 SSRF/DNS rebinding 的安全边界。

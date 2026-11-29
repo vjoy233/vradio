@@ -107,7 +107,23 @@ function guardLookup(host, opts, cb) {
     if (err) return cb(err);
     let bad;
     try {
-      bad = (opts && opts.all) ? rest[0].some(x => isPrivateIp(x.address)) : isPrivateIp(rest[0]);
+      if (opts && opts.all) {
+        const addrs = rest[0];
+        // dns.lookup(..., {all:true}) 正常返回非空数组；地址和 family
+        // 都必须是可信的 DNS 结果，异常结构一律 fail closed。
+        if (!Array.isArray(addrs) || !addrs.length) throw new Error('invalid DNS result');
+        if (addrs.some(x => !x || typeof x.address !== 'string'
+          || ![4, 6].includes(x.family) || net.isIP(x.address) !== x.family)) {
+          throw new Error('invalid DNS result');
+        }
+        bad = addrs.some(x => isPrivateIp(x.address));
+      } else {
+        const address = rest[0], family = rest[1];
+        if (typeof address !== 'string' || ![4, 6].includes(family) || net.isIP(address) !== family) {
+          throw new Error('invalid DNS result');
+        }
+        bad = isPrivateIp(address);
+      }
     } catch (_) {
       // DNS 返回异常结构时 fail closed；不捕获调用方回调异常，避免重复调用。
       return cb(new Error('目标解析地址非法: ' + host));

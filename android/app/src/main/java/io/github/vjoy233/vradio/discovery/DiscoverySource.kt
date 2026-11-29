@@ -35,6 +35,12 @@ object DiscoverySourceParser {
   private val HASH = Regex("[0-9a-f]{64}")
   private val ISO = Regex("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z")
 
+  /**
+   * 仅校验 URL 格式，不是公网目标或 SSRF 安全校验；私网等地址可能通过。
+   * 当前解析契约尚未冻结，且与 Web 侧规则不完全一致。
+   * 未来接入联网前，须在实际连接时校验 DNS 解析结果并防止 DNS rebinding，
+   * 对每次重定向目标重新执行同等校验及连接保护；不能仅依赖此处的格式检查。
+   */
   private fun urlOk(s: String): Boolean = runCatching { val u = URI(s); (u.scheme == "http" || u.scheme == "https") && !u.host.isNullOrBlank() && !s.any { it <= ' ' || it == '"' || it == '<' || it == '>' } }.getOrDefault(false)
 
   fun parse(text: String, maxBytes: Int = MAX_BYTES): DiscoverySource? {

@@ -1,5 +1,6 @@
 'use strict';
 // 独立实验纯函数：不接线、不联网；摘要函数由调用方注入。
+// 拒绝 URL 中的方括号及 JSON 容器深度上限 3 仅为实验选择，并非已冻结协议或跨端一致性的证明。
 (function (root) {
  function fail() { throw new Error('invalid C3 v2'); }
  function json(bytes, max) {

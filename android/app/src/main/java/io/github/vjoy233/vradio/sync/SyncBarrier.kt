@@ -29,8 +29,17 @@ internal object SyncBarrier {
     }
   }
   // 调用方须持有 mutex：先持久记录未知状态，再丢弃旧重试意图。每次新事件换 token。
-  fun notice(dir: File, list: (File) -> Array<String>? = { it.list() }): String? {
-    val names = runCatching { list(dir) }.getOrNull() ?: return "不可读取"
+  fun notice(dir: File, list: (File) -> Array<String>? = { it.list() },
+             move: (File, File) -> Boolean = { from, to -> from.renameTo(to) }): String? {
+    var names = runCatching { list(dir) }.getOrNull() ?: return "不可读取"
+    // 旧固定文件名不能当 token（删除后重建会 ABA）；先在锁内改名成唯一身份。
+    if ("full-sync-logo-retry" in names) {
+      val old = File(dir, "full-sync-logo-retry")
+      val target = File(dir, "light-update-unknown-${java.util.UUID.randomUUID()}")
+      if (!runCatching { move(old, target) }.getOrDefault(false)) return "不可读取"
+      names = runCatching { list(dir) }.getOrNull() ?: return "不可读取"
+      if (target.name !in names) return "不可读取"
+    }
     return names.filter { it.matches(Regex("light-update-unknown-[0-9a-f-]{36}")) }.sorted().takeIf { it.isNotEmpty() }?.joinToString(",")
   }
   fun acknowledge(dir: File, token: String, delete: (File) -> Boolean = { it.delete() }): Boolean {

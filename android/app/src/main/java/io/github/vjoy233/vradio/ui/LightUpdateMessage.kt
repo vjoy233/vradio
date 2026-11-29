@@ -54,7 +54,4 @@ internal suspend fun finishSyncState(refresh: suspend () -> Unit, release: () ->
 fun syncFailureMessage(why: String, barrier: Boolean): String =
   "同步未完成：$why" + if (barrier) "；数据可能已部分写入，请重启应用以载入磁盘数据，再重新执行端内同步" else ""
 
-fun logoRetryNotice(pending: Boolean): String =
-  if (pending) "台标可能仍需更新；可重新执行端内同步修复台标" else ""
-
 fun metadataUnavailable(parsed: Boolean, bound: Boolean): Boolean = !parsed || !bound

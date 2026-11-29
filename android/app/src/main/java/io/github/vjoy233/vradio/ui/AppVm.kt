@@ -227,8 +227,6 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     if (!ok) toast("告警未清除，请重新检查后重试")
   } }
   val syncBusy = MutableStateFlow(false); val syncMsg = MutableStateFlow("")
-  val logoRetryPending = MutableStateFlow(false)
-  private fun refreshLogoRetry() { logoRetryPending.value = io.github.vjoy233.vradio.sync.SyncBarrier.logoRetryPending(ctx.filesDir) }
   val freshnessPref = MutableStateFlow(Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)))
   val freshnessPrompt = MutableStateFlow(false)
   val freshnessAge = MutableStateFlow("unknown")
@@ -477,7 +475,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     val fMeta = light.metaText()
     runCatching { quality.load() }                            // B2 质量侧车（坏文件按空库恢复）
     val parsedMeta = RadioMeta.parse(fMeta ?: readAsset("radio-meta.json"))
-    radioMeta.value = parsedMeta ?: RadioMeta.EMPTY   // 缺件/坏件空对象兜底
+    radioMeta.value = parsedMeta ?: RadioMeta.EMPTY
     // AIbot P1-4 混态拦截：meta 与当前 radio 资产须同批（filesDir/assets 来源配对 + stamp.meta 见证 +
     // 三轮 P1 内容哈希核对——新 radio 配残留旧 stamp 时哈希对不上）→ 不绑定则发现页「最近新增」置空（不猜）
     val hashW = light.stampHashOk()
@@ -494,7 +492,6 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     stamp.value++
     primeAll()
     withContext(Dispatchers.Main) {
-      refreshLogoRetry()
       booted = true
       consumePending()   // batch1 启动末梢：E3 快捷方式点播 > E4 接流预填 > N4 自动续播（默认关）
       updateShortcuts()  // E3 动态快捷方式初装（收藏变更/导入时增量刷新）
@@ -1326,8 +1323,8 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         texts.second?.let { runCatching { logos.loadBuiltins(it) } }
         val nfMeta = light.metaText()
         radioMeta.value = RadioMeta.parse(nfMeta) ?: RadioMeta.EMPTY
-        val h = light.stampHashOk()
-        metaBound = RadioMeta.bound(true, nfMeta != null, light.stampMetaOk(), h.first, h.second)
+        val hW = light.stampHashOk()
+        metaBound = RadioMeta.bound(true, nfMeta != null, light.stampMetaOk(), hW.first, hW.second)
         metadataUnbound.value = metadataUnavailable(RadioMeta.parse(nfMeta) != null, metaBound)
         lib.reload(); stamp.value++
         primeAll()

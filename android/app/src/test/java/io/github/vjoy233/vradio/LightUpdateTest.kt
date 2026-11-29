@@ -892,12 +892,15 @@ class LightUpdateTest {
     }
     val engine = SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir)
     assertTrue(engine.run(large).ok)
-    assertTrue(SyncBarrier.logoRetryPending(dir))
+    val notice = SyncBarrier.notice(dir)
+    assertNotNull(notice)
     assertFalse(File(dir, "light-update.pending").exists())
     val synced = File(dir, "radio.txt").readText()
     val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     assertNull(lu.check(lu.stamp()!!)); assertEquals(synced, lu.radioText())
-    assertTrue(logoRetryNotice(SyncBarrier.logoRetryPending(dir)).contains("可能"))
+    assertEquals(notice, lu.unknownNotice())
+    assertTrue(lu.acknowledgeUnknown(notice!!))
+    assertNull(lu.unknownNotice())
   }
 
   @Test fun 元数据失败后全同步无法凭台标恢复绑定() = runBlocking {
@@ -912,9 +915,12 @@ class LightUpdateTest {
     assertTrue(SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir).run(large).ok)
     val h = lu.stampHashOk()
     assertFalse(RadioMeta.bound(true, lu.metaText() != null, lu.stampMetaOk(), h.first, h.second))
-    assertTrue(SyncBarrier.logoRetryPending(dir))
+    val notice = lu.unknownNotice()!!
     SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, true); SyncBarrier.finish(dir)
     assertFalse(SyncBarrier.logoRetryPending(dir))
+    assertEquals(notice, lu.unknownNotice()) // 同步成功不能代替用户确认未知结果。
+    assertTrue(lu.acknowledgeUnknown(notice))
+    assertNull(lu.unknownNotice())
     val h2 = lu.stampHashOk()
     assertFalse(RadioMeta.bound(true, lu.metaText() != null, lu.stampMetaOk(), h2.first, h2.second))
   }

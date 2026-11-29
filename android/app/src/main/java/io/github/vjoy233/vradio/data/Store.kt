@@ -28,7 +28,7 @@ object Store {
 
   @Synchronized
   fun init(dir: File) {
-    if (!canBump()) { trusted = false; return }
+    if (!canBump()) return
     bumpVersion()
     file = File(dir, "store.json")
     mem.clear()

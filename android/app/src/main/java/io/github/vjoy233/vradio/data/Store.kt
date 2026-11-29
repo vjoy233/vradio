@@ -2,69 +2,83 @@ package io.github.vjoy233.vradio.data
 
 import io.github.vjoy233.vradio.consts.C
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 
-/* 存储收敛层（对标 store.js，安卓单进程大幅简化）：无 rev 发号/脏标记/多标签广播——白名单 13 键 +
-   tmp+rename 原子落盘即全部。get/set 值恒为 JSON 字符串（与 Web localStorage 镜像 / data/store.json 完全同格式），
-   是 radio.* 持久键的唯一读写出口（player 层的 volperst/srcmem2 也走这里）。
-   ⚠ 新增任何 radio.* 持久键必须同步扩 consts.C.KEYS 与 Web 侧 store.js KEYS / server.js STORE_KEYS（两侧契约）。 */
+/* radio.* 的唯一持久化出口。初读失败时磁盘内容未知，整进程保持只读封锁；
+   不以空内存重试覆盖，也不允许把空快照当作备份导出。 */
 object Store {
   private var file: File? = null
   private val mem = HashMap<String, String>()
+  private var unknown = JSONObject()
+  private var trusted = false
 
   @Synchronized
-  fun init(dir: File) { // VRadioApp.onCreate 调一次（重复 init = 换目录重载，测试用）
-    dir.mkdirs()
+  fun init(dir: File) {
     file = File(dir, "store.json")
     mem.clear()
-    val f = file ?: return
-    if (!f.exists()) return
-    val o = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return // 坏 JSON 视为空库（Web 同款容错）
-    for (k in o.keys()) {
-      if (k !in C.KEYS) continue // 白名单外键不载入
-      val v = o.opt(k)
-      if (v is String) mem[k] = v
+    unknown = JSONObject()
+    trusted = false
+    try {
+      check(Files.readAttributes(dir.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java).isDirectory) { "store 目录不可用" }
+      val text = try { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(Files.readAllBytes(file!!.toPath()))).toString() }
+                 catch (e: NoSuchFileException) {
+                   if (!Files.notExists(file!!.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw e
+                   trusted = true; return
+                 }
+      val tokener = JSONTokener(text)
+      val o = tokener.nextValue() as? JSONObject ?: error("store 根节点不是对象")
+      check(tokener.nextClean() == '\u0000') { "store 对象后有多余内容" }
+      val loaded = HashMap<String, String>()
+      for (k in o.keys()) {
+        val v = o.opt(k)
+        if (k !in C.KEYS) { unknown.put(k, v); continue }
+        // 已知键的未知值无法安全解释或覆盖（启动重绑定会重写这些键）。
+        check(v is String) { "store 已知键值不是字符串" }
+        loaded[k] = v
+      }
+      mem.putAll(loaded)
+      trusted = true
+    } catch (e: Exception) {
+      println("[vradio] store.json 初读失败，已禁止覆盖: $e")
     }
   }
 
-  @Synchronized
-  fun get(k: String): String? = mem[k]
+  @Synchronized fun isTrusted(): Boolean = trusted
+  @Synchronized fun get(k: String): String? = mem[k]
+  @Synchronized fun set(k: String, v: String) { if (!trusted) return; mem[k] = v; persist() }
+  @Synchronized fun remove(k: String) { if (!trusted) return; mem.remove(k); persist() }
 
   @Synchronized
-  fun set(k: String, v: String) { mem[k] = v; persist() }
-
-  @Synchronized
-  fun remove(k: String) { mem.remove(k); persist() }
-
-  @Synchronized
-  fun snapshot(): Map<String, String> { // 白名单内且存在的键（exportAll / 备份导出用）
+  fun snapshot(): Map<String, String> {
+    check(trusted) { "store 初读失败，不能导出未知数据" }
     val o = LinkedHashMap<String, String>()
     for (k in C.KEYS) mem[k]?.let { o[k] = it }
     return o
   }
 
   @Synchronized
-  fun applyAll(data: Map<String, String>) { // 导入恢复（app.js importAll 同语义）：白名单键有值写入/缺键 remove
-    for (k in C.KEYS) {
-      val v = data[k]
-      if (v != null) mem[k] = v else mem.remove(k)
-    }
-    persist()
-  }
+  fun applyAll(data: Map<String, String>) { applyAllChecked(data) }
 
   @Synchronized
-  fun applyAllChecked(data: Map<String, String>): Boolean { // 备份事务专用（AIbot 三轮 P1-2）：同 applyAll 但落盘失败可被调用方感知（false）——
-    for (k in C.KEYS) {                                      // 吞失败的 persist 只适合普通 set/remove（内存态仍在下次重试），
-      val v = data[k]                                        // 事务需要「任一步失败整体回滚」，不能不知情地继续替换 my-radio/quality
+  fun applyAllChecked(data: Map<String, String>): Boolean {
+    if (!trusted) return false
+    for (k in C.KEYS) {
+      val v = data[k]
       if (v != null) mem[k] = v else mem.remove(k)
     }
     return persist()
   }
 
-  private fun persist(): Boolean { // 全量落盘：tmp+rename 原子写，进程写一半被杀不丢收藏（A3 纪律）。
-    val f = file ?: return true // 未 init：仅内存（正常流程不会走到；内存即全部，视为成功）
-    return runCatching {        // 单进程低频写，不做 debounce（Web 的 300ms 攒批是音量条连写护栏，安卓侧同场景写入量毫秒级）
-      writeTextAtomic(f, JSONObject(mem).toString())          // AIbot P2-6：统一原子写实现（含 rename 拒绝降级）
+  private fun persist(): Boolean {
+    if (!trusted) return false
+    val f = file ?: return false
+    return runCatching {
+      val out = JSONObject(unknown.toString())
+      for ((k, v) in mem) out.put(k, v)
+      writeTextAtomic(f, out.toString())
       true
     }.getOrElse {
       println("[vradio] store.json 落盘失败（内存态仍在，下次写入重试）: $it")

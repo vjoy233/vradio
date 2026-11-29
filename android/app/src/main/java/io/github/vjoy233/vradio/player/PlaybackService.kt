@@ -3,6 +3,7 @@ package io.github.vjoy233.vradio.player
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import io.github.vjoy233.vradio.widget.WidgetPush
+import io.github.vjoy233.vradio.data.Store
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +21,7 @@ class PlaybackService : MediaSessionService() {
 
   override fun onCreate() {
     super.onCreate()
+    if (!Store.isTrusted()) { WidgetPush.updateAll(applicationContext); stopSelf(); return }
     scope.launch {
       PlayerHolder.ui.collect { WidgetPush.onUi(applicationContext, it) }
     }
@@ -32,7 +34,7 @@ class PlaybackService : MediaSessionService() {
     }
   }
 
-  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = PlayerHolder.session
+  override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = if (Store.isTrusted()) PlayerHolder.session else null
 
   override fun onDestroy() {
     scope.cancel()

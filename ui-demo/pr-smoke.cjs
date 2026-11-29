@@ -360,6 +360,16 @@ async function run(chromium) {
 
     // —— [H] 性能哨兵（正式页全库 render 中位 <100ms；空闲窗口探测同 p6 口径：FAIL 隔 45s 重试至多 2 轮取最小）——
     console.log('[H] render 性能哨兵');
+    // 发现/诊断用例会留下分类及搜索；全库总数不能证明实际渲染了全库。
+    const coverage = await page.evaluate(() => {
+      App.state.scope = 'all'; App.state.cat = '全部'; App.state.keyword = '';
+      document.getElementById('q').value = ''; App.render();
+      const expected = new Set(App.state.stations.filter(s => !s.hidden && !App.cfg.hideC[s.c] &&
+        (App.state.showDead || s.health !== 'dead')).map(s => s.c + '|' + s.n)).size;
+      return { expected, visible: App.visible().length, rendered: document.querySelectorAll('#list > [role="listitem"]').length };
+    });
+    report.perf.coverage = coverage;
+    check(`H0 无筛选全库渲染 ${coverage.rendered}/${coverage.expected} 台`, coverage.expected > 50 && coverage.visible === coverage.expected && coverage.rendered === coverage.expected);
     const renderProbe = () => page.evaluate(() => { const t = []; for (let i = 0; i < 5; i++) { const t0 = performance.now(); App.render(); t.push(performance.now() - t0); } t.sort((a, b) => a - b); return { median: Math.round(t[2] * 10) / 10, stations: App.state.stations.length }; });
     const rounds = [];
     for (let i = 0; i < 3; i++) {

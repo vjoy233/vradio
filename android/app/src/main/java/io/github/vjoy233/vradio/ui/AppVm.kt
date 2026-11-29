@@ -227,6 +227,15 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     if (!ok) toast("告警未清除，请重新检查后重试")
   } }
   val syncBusy = MutableStateFlow(false); val syncMsg = MutableStateFlow("")
+  val healthScopeWarning = MutableStateFlow(false)
+  private val healthScopeUi = io.github.vjoy233.vradio.sync.HealthScopeUiCoordinator(
+    read = { withContext(Dispatchers.IO) { io.github.vjoy233.vradio.sync.HealthScopeWarning.snapshot(ctx.filesDir) } },
+    ack = { seen -> withContext(Dispatchers.IO) { io.github.vjoy233.vradio.sync.HealthScopeWarning.acknowledge(ctx.filesDir, seen) } },
+    publish = { healthScopeWarning.value = it })
+  private fun refreshHealthScopeWarning() { viewModelScope.launch { healthScopeUi.refresh() } }
+  fun acknowledgeHealthScopeWarning() { viewModelScope.launch { healthScopeUi.acknowledge() } }
+  val logoRetryPending = MutableStateFlow(false)
+  private fun refreshLogoRetry() { logoRetryPending.value = io.github.vjoy233.vradio.sync.SyncBarrier.logoRetryPending(ctx.filesDir) }
   val freshnessPref = MutableStateFlow(Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)))
   val freshnessPrompt = MutableStateFlow(false)
   val freshnessAge = MutableStateFlow("unknown")
@@ -494,6 +503,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     stamp.value++
     primeAll()
     withContext(Dispatchers.Main) {
+      refreshLogoRetry(); refreshHealthScopeWarning()
       booted = true
       consumePending()   // batch1 启动末梢：E3 快捷方式点播 > E4 接流预填 > N4 自动续播（默认关）
       updateShortcuts()  // E3 动态快捷方式初装（收藏变更/导入时增量刷新）
@@ -1253,6 +1263,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   }
 
   private fun runCheckUpdate() {                                          // 门后执行体（直跑或确认后续跑，唯一调 light.check/apply 的路径）
+    viewModelScope.launch { healthScopeUi.resetAndRefresh() }
     viewModelScope.launch {
       if (updateBusy.value) return@launch
       if (syncBusy.value) { updateMsg.value = "同步进行中，等同步完成后再检查更新（两通道写同一份 filesDir 数据，并发会互相覆盖）"; return@launch }   // 审计 P2：互锁
@@ -1270,6 +1281,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         updateMsg.value = "发现新数据（${newer.take(10)}），下载中…"
         val before = lib.favs.mapNotNull { f -> runCatching { lib.resolve(f.k) }.getOrNull()?.let { f to it } }
         val res = withContext(Dispatchers.IO) { runCatching { light.apply(lib.mainText) }.getOrNull() }
+        refreshHealthScopeWarning()
         if (res == null) { updateMsg.value = "更新未完成：${light.lastFailWhy.ifEmpty { "发生异常，请检查本地数据" }}"; return@launch }
         val texts = withContext(Dispatchers.IO) { light.radioText() to light.logosText() }
         texts.first?.let { lib.mainText = it }
@@ -1286,7 +1298,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         pointGone(before)                                                 // 收藏台消失点名（removed ∩ 收藏）
         if (res.addedCheck.isNotEmpty()) { delay(800); incCheck(res.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4 增量体检（审计 P2）：D7 是主更新通道且安卓无首启基线——缺此调用 D7 新增国内台永远零体检（Web 唯一同步路径必跑 incHealth）
       } catch (e: Exception) { updateMsg.value = "检查更新失败：${e.message ?: "网络错误"}" }
-      finally { updateBusy.value = false }
+      finally { refreshHealthScopeWarning(); updateBusy.value = false }
     }
   }
 
@@ -1304,6 +1316,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   }
 
   private fun runFullSync() {
+    viewModelScope.launch { healthScopeUi.resetAndRefresh() }
     viewModelScope.launch {
       if (syncBusy.value) return@launch
       if (updateBusy.value) { syncMsg.value = "数据更新进行中，稍后再同步"; return@launch }   // 审计 P2：互锁（与 checkUpdate 对称）
@@ -1320,6 +1333,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
       try {
         val before = lib.favs.mapNotNull { f -> runCatching { lib.resolve(f.k) }.getOrNull()?.let { f to it } }
         val d = withContext(Dispatchers.IO) { engine.run(lib.mainText) }
+        refreshHealthScopeWarning()
         if (!d.ok) {
           syncMsg.value = "同步失败：合并结果异常，已保留原列表"; toast(syncMsg.value); return@launch
         }
@@ -1343,7 +1357,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         syncMsg.value = syncFailureMessage(e.message ?: "网络错误", java.io.File(ctx.filesDir, "full-sync.pending").exists())
         toast(syncMsg.value)
       }
-      finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry() } finally { syncBusy.value = false } } }
+      finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry(); refreshHealthScopeWarning() } finally { syncBusy.value = false } } }
     }
   }
 
@@ -1524,31 +1538,35 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
             // 未勾选 = 保留本机 sidecar（快照也不必留）；applyStore/rollbackStore 升级为可感知落盘失败（三轮 P1-2）
             val restoreQ = pay.quality != null && sidecarChoice
             val restoreL = pay.listenStats != null && sidecarChoice
-            val snap = Store.snapshot()
+            val storeSnap = Store.snapshotVersioned()
+            val snap = storeSnap.data
             val myOld = myRadio.readText()
             val qSnap = if (restoreQ) quality.capture() else null
             val qData = if (restoreQ) pay.quality!!.optJSONObject("data") else null
             val lsSnap = if (restoreL) listenSidecar.load() else null   // 旧收听统计快照（磁盘态；回滚经同通道回写）
             val lsData = if (restoreL) pay.listenStats!!.optJSONObject("data") else null
+            var importStoreVersion = storeSnap.version
+            var importStoreConflict = false
             val err = withContext(Dispatchers.IO) {
               fun lsApply(): Boolean {                                   // days → 白名单解码 + trim → 快照覆盖落盘（save 回执可判定）
                 val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
                 return listenSidecar.save(ListenStats.trim(st))
               }
               val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
-                { Store.applyAllChecked(pay.data) },                     // 白名单键写入/缺键 remove；落盘失败可感知（三轮 P1-2）
-                { Store.applyAllChecked(snap) },
-                { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },   // v1 无 my 不动；v2 读 my；v3 读 myRadio
-                { runCatching { myRadio.replace(myOld) } },
-                { qData == null || quality.replaceImport(qData) },        // sidecar 最后提交（覆盖语义，§13.2-6）
-                { qSnap == null || quality.restore(qSnap) },             // 失败恢复旧 quality 快照（replaceImport 内部已自恢复，此处兜底盘面）
-                { lsData == null || lsApply() },                         // 收听统计四件事务收官（B4）
-                { lsSnap == null || listenSidecar.save(lsSnap) },        // 失败恢复旧统计快照（save 回执失败仅内存不留）
+                applyStore = { Store.applyAllCheckedIfVersion(pay.data, storeSnap.version).let { r -> if (r.ok) { importStoreVersion = r.version; true } else { importStoreConflict = r.outcome == Store.ApplyOutcome.CONFLICT; false } } },
+                rollbackStore = { Store.restoreIfVersion(snap, importStoreVersion) },
+                applyMy = { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },
+                rollbackMy = { runCatching { myRadio.replace(myOld) }.getOrDefault(false) },
+                applyQuality = { qData == null || quality.replaceImport(qData) },
+                rollbackQuality = { qSnap == null || quality.restore(qSnap) },
+                applyListenStats = { lsData == null || lsApply() },
+                rollbackListenStats = { lsSnap == null || listenSidecar.save(lsSnap) },
+                storeConflict = { importStoreConflict },
               ), lsData)
               lib.myText = myRadio.readText()
               e
             }
-            if (err != null) { toast("导入失败：$err，已回滚到导入前状态"); return@launch }
+            if (err != null) { toast("导入失败：$err"); return@launch }
             // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
             // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
             freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))

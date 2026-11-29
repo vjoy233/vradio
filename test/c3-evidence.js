@@ -62,10 +62,12 @@ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'c3-offline-test-'));
 try {
   const f=path.join(dir,'evidence.json'); fs.writeFileSync(f,JSON.stringify(fixture())); const before=fs.readFileSync(f);
   let p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'});
-  assert.equal(p.status,0,p.stderr); assert.equal(JSON.parse(p.stdout).decision,'NO_GO'); assert.deepStrictEqual(fs.readFileSync(f),before);
+  assert.equal(p.status,0,p.stderr); r=JSON.parse(p.stdout); assert.equal(r.structure,'VALID'); assert.equal(r.arithmetic,'PASS'); assert.equal(r.decision,'NO_GO'); assert.deepStrictEqual(fs.readFileSync(f),before);
+  p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js')],{encoding:'utf8'}); assert.equal(p.status,2); assert(p.stderr.includes('0 仅结构有效且算术通过，绝非发布许可')); assert(p.stderr.includes('decision 始终为 NO_GO'));
   p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f,path.join(dir,'out.json')],{encoding:'utf8'}); assert.equal(p.status,2); assert(!fs.existsSync(path.join(dir,'out.json')));
   p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),'https://example.test/x.json'],{encoding:'utf8'}); assert.equal(p.status,2);
-  const bad=fixture(); bad.rounds[0].results=[]; fs.writeFileSync(f,JSON.stringify(bad)); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,1); assert.equal(JSON.parse(p.stdout).decision,'NO_GO');
+  const bad=fixture(); bad.rounds[0].results=[]; fs.writeFileSync(f,JSON.stringify(bad)); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,1); r=JSON.parse(p.stdout); assert.equal(r.structure,'VALID'); assert.equal(r.arithmetic,'FAIL'); assert.equal(r.decision,'NO_GO');
+  bad.version=0; fs.writeFileSync(f,JSON.stringify(bad)); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,1); r=JSON.parse(p.stdout); assert.equal(r.structure,'INVALID'); assert.equal(r.arithmetic,'NOT_EVALUATED'); assert.equal(r.decision,'NO_GO');
   fs.writeFileSync(f,'{'); p=cp.spawnSync(process.execPath,[path.join(__dirname,'../tools/c3-evidence.js'),f],{encoding:'utf8'}); assert.equal(p.status,2);
 } finally { fs.readdirSync(dir).forEach(name => fs.unlinkSync(path.join(dir,name))); fs.rmdirSync(dir); }
 console.log('c3-evidence: offline arithmetic and CLI tests passed');

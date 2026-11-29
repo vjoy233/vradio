@@ -69,7 +69,9 @@ function evaluate(e) {
     limitations:['输入均为自报；本工具没有可信身份、签名信任根、真实测量、真人试听、国内直连、许可或设备验证能力。', '算术 PASS 不是发布许可；缺独立可信审核仍为 NO_GO。']};
 }
 function main(args) {
-  if (args.length !== 1 || !/\.json$/i.test(args[0])) { console.error('用法：node tools/c3-evidence.js <只读 JSON 文件>'); return 2; }
+  if (args.length !== 1 || !/\.json$/i.test(args[0])) {
+    console.error('用法：node tools/c3-evidence.js <只读 JSON 文件>\n退出码：0 仅结构有效且算术通过，绝非发布许可；1 结构无效或算术未通过；2 用法、读取或解析错误。decision 始终为 NO_GO。'); return 2;
+  }
   try {
     const stat = fs.lstatSync(args[0]);
     if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw Error('仅接受不超过 8 MiB 的普通文件（拒绝最终符号链接）');

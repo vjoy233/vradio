@@ -168,7 +168,7 @@ ok('发现组实际渲染累计稳定性及最近观测有效提示（含无数�
   const m = src.match(/\nApp\.boot\(\);\s*$/) || src.match(/\nif \(typeof document !== 'undefined'\) App\.boot\(\);[\s\S]*$/);
   assert.ok(m);
   const body = {}, sb = { console, document: { getElementById: () => body },
-    QualityStore: { summary: () => qa({ stability: 'good', directCount: 1, lastObservedAt: Date.now() }) },
+    QualityStore: { summary: () => qa({ stability: 'good', directCount: 1, lastObservedAt: Date.now() - 1000 }) },
     qExplain: require('../quality-store').qExplain, FEATURES: { sourceExplain: true }, Player: {} };
   vm.createContext(sb); vm.runInContext(src.slice(0, m.index) + '\nthis.App = App;', sb);
   const app = sb.App; app.state.stations = [{ c: '分类', n: '电台', u: ['https://s/live'] }];

@@ -25,10 +25,10 @@ class MyRadioTest {
     val file = File(dir, "my-radio.txt")
     var writes = 0
     fun run(my: List<String>?, failQuality: Boolean): String? = mr.withImportSnapshot(my) { old ->
-      Backup.commitImport(emptyMap(), my, null, Backup.ImportIO(
+      Backup.commitImport(emptyMap(), my, if (failQuality) org.json.JSONObject() else null, Backup.ImportIO(
         { writes++; true }, { writes++; true },
         { writes++; my == null || mr.replace(my.joinToString("\n")) },
-        { if (old != null) mr.restoreImport(old) },
+        { if (old != null) mr.restoreImport(old); true },
         { writes++; !failQuality }, { writes++; true }
       ))
     }

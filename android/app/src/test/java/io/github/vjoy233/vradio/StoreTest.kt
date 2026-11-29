@@ -47,14 +47,55 @@ class StoreTest {
     assertFalse(s.containsKey("radio.junk"))
   }
 
-  @Test fun badJsonTolerated() { // 坏 store.json 视为空库，随后读写照常
-    File(dir, "store.json").writeText("{{{not json")
+  @Test fun badInitialReadBlocksAllWritesAndSnapshot() {
+    val f = File(dir, "store.json")
+    val original = "{{{not json"
+    f.writeText(original)
     Store.init(dir)
-    assertNull(Store.get(C.K_FAVS))
+    assertFalse(Store.isTrusted())
     Store.set(C.K_FAVS, "[]")
-    assertEquals("[]", Store.get(C.K_FAVS))
+    Store.remove(C.K_FAVS)
+    Store.applyAll(mapOf(C.K_THEME to "dark"))
+    assertFalse(Store.applyAllChecked(mapOf(C.K_THEME to "dark")))
+    assertTrue(runCatching { Store.snapshot() }.isFailure)
+    assertEquals(original, f.readText())
+    assertNull(Store.get(C.K_FAVS))
+  }
+
+  @Test fun nonFileAndUnknownShapeBlockWrites() {
+    val f = File(dir, "store.json")
+    f.mkdir()
     Store.init(dir)
-    assertEquals("[]", Store.get(C.K_FAVS)) // 修复后可正常回读
+    assertFalse(Store.isTrusted())
+    Store.set(C.K_THEME, "dark")
+    assertTrue(f.isDirectory)
+    f.delete()
+    for (text in listOf("[]", "{\"radio.theme\":1}", "{} trailing")) {
+      f.writeText(text)
+      Store.init(dir)
+      assertFalse(text, Store.isTrusted())
+      assertFalse(Store.applyAllChecked(emptyMap()))
+      assertEquals(text, f.readText())
+    }
+  }
+
+  @Test fun unknownKeysSurviveMutationsAndImport() {
+    val f = File(dir, "store.json")
+    f.writeText("{\"future.key\":{\"a\":[1,true]},\"radio.theme\":\"dark\"}")
+    Store.init(dir)
+    assertTrue(Store.isTrusted())
+    Store.set("future.key", "overridden in memory")
+    assertEquals("overridden in memory", Store.get("future.key"))
+    assertEquals(1, org.json.JSONObject(f.readText()).getJSONObject("future.key").getJSONArray("a").getInt(0))
+    Store.remove("future.key")
+    assertNull(Store.get("future.key"))
+    assertEquals(1, org.json.JSONObject(f.readText()).getJSONObject("future.key").getJSONArray("a").getInt(0))
+    Store.set(C.K_THEME, "light")
+    Store.remove(C.K_THEME)
+    assertTrue(Store.applyAllChecked(mapOf(C.K_VOL to "80")))
+    val o = org.json.JSONObject(f.readText())
+    assertEquals(1, o.getJSONObject("future.key").getJSONArray("a").getInt(0))
+    assertEquals("80", o.getString(C.K_VOL))
   }
 
   @Test fun applyAllRemovesMissingKeys() { // 导入语义：白名单键有值写入/缺键 remove；白名单外键忽略
@@ -67,4 +108,20 @@ class StoreTest {
     Store.init(dir)
     assertNull(Store.get(C.K_FAVS)) // remove 已落盘
   }
+  @Test fun untrustedReadAlsoBlocksCheckedAndVersionedWrites() {
+    Store.set(C.K_VOL, "30")
+    val before = Store.snapshotVersioned()
+    val f = File(dir, "store.json")
+    f.writeText("invalid")
+    Store.init(dir)
+    assertFalse(Store.setChecked(C.K_VOL, "90"))
+    assertFalse(Store.removeChecked(C.K_VOL))
+    assertFalse(Store.versionIs(before.version))
+    assertFalse(Store.applyAllCheckedIfVersion(mapOf(C.K_VOL to "90"), before.version).ok)
+    assertFalse(Store.restoreIfVersion(before.data, before.version))
+    assertTrue(runCatching { Store.snapshotVersioned() }.isFailure)
+    assertEquals("invalid", f.readText())
+    assertNull(Store.get(C.K_VOL))
+  }
+
 }

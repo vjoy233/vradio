@@ -14,6 +14,7 @@ import io.github.vjoy233.vradio.check.CheckStream
 import io.github.vjoy233.vradio.check.RawHttp
 import io.github.vjoy233.vradio.ui.lightUpdateMessage
 import io.github.vjoy233.vradio.ui.syncFailureMessage
+import io.github.vjoy233.vradio.ui.syncAbortedMessage
 import io.github.vjoy233.vradio.ui.logoRetryNotice
 import io.github.vjoy233.vradio.ui.metadataUnavailable
 import io.github.vjoy233.vradio.ui.finishSyncState
@@ -661,6 +662,7 @@ class LightUpdateTest {
   @Test fun 同步排队时使用轻更新后的实际主库() = runBlocking {
     val dir = tmp.newFolder()
     val large = "华语音乐,#genre#\r\n" + (1..810).joinToString("\r\n") { "台$it,http://radio/$it.mp3" } + "\r\n"
+    val old = "华语音乐,#genre#\r\n" + (1..310).joinToString("\r\n") { "台$it,http://radio/$it.mp3" } + "\r\n"
     val entered = CompletableDeferred<Unit>(); val resume = CompletableDeferred<Unit>()
     val map = fullMap(radio = large, meta = metaV1)
     val http = object : HttpText {
@@ -671,7 +673,7 @@ class LightUpdateTest {
     }
     val lu = LightUpdate(Gh(http, 0), dir)
     assertNotNull(lu.check("2026-10-01T00:00:00Z"))
-    val update = async { lu.apply(radioV1) }
+    val update = async { lu.apply(old) }
     entered.await()
     val raw = object : RawHttp {
       override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
@@ -750,6 +752,268 @@ class LightUpdateTest {
     assertNull(lu.check("2026-10-01T00:00:00Z"))
     SyncBarrier.finish(dir)
     assertFalse(SyncBarrier.active(dir))
+  }
+
+  @Test fun 屏障三态及故障拒绝清除() = runBlocking {
+    SyncBarrier.mutex.lock()
+    try {
+      val dir = tmp.newFolder()
+      val marker = File(dir, "full-sync.pending")
+      assertEquals(SyncBarrier.Presence.ABSENT, SyncBarrier.probe(marker))
+      assertEquals(SyncBarrier.Presence.UNKNOWN, SyncBarrier.probe(marker) { throw java.io.IOException("injected") })
+      assertEquals(SyncBarrier.Presence.UNKNOWN, SyncBarrier.probe(File(dir, "missing-parent/marker")))
+      marker.mkdir()
+      assertEquals(SyncBarrier.Presence.PRESENT, SyncBarrier.probe(marker))
+      assertTrue(runCatching { SyncBarrier.begin(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(marker.isDirectory)
+      marker.delete()
+      SyncBarrier.begin(dir)
+      val light = File(dir, "light-update.pending"); light.writeText("pending")
+      val unknownLight: (File) -> SyncBarrier.Presence = { if (it == light) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+      var deleted = false
+      assertTrue(runCatching { SyncBarrier.finish(dir, inspect = unknownLight) { deleted = true; it.delete() } }.exceptionOrNull() is java.io.IOException)
+      assertFalse(deleted); assertTrue(marker.isFile); assertTrue(light.isFile)
+      assertTrue(runCatching { SyncBarrier.prepareLogoRetry(dir, false, unknownLight) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(marker.isFile); assertTrue(light.isFile)
+      SyncBarrier.prepareLogoRetry(dir, false)
+      SyncBarrier.finish(dir)
+      assertTrue(SyncBarrier.logoRetryPending(dir))
+    } finally { SyncBarrier.mutex.unlock() }
+  }
+
+  @Test fun 最后删除屏障及未知结果不夸大保证() {
+    val dir = tmp.newFolder()
+    val full = File(dir, "full-sync.pending")
+    val light = File(dir, "light-update.pending")
+    SyncBarrier.begin(dir); light.writeText("pending")
+    val calls = mutableListOf<String>()
+    var fullChecks = 0
+    val unknownFull: (File) -> SyncBarrier.Presence = { if (it == full && ++fullChecks > 1) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+    assertTrue(runCatching { SyncBarrier.finish(dir, inspect = unknownFull) { calls.add(it.name); it.delete() } }.isFailure)
+    assertEquals(listOf("light-update.pending"), calls)
+    assertTrue(full.exists()); assertFalse(light.exists())
+    light.writeText("pending"); calls.clear()
+    var fullDeleted = false
+    val uncertainAfterDelete: (File) -> SyncBarrier.Presence = { if (it == full && fullDeleted) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+    assertTrue(runCatching { SyncBarrier.finish(dir, inspect = uncertainAfterDelete) { calls.add(it.name); val ok = it.delete(); if (it == full) fullDeleted = true; ok } }.isFailure)
+    assertEquals(listOf("light-update.pending", "full-sync.pending"), calls)
+    assertFalse(full.exists()) // 删除已生效但观察结果未知，不能声称屏障保留
+    light.writeText("pending")
+    assertTrue(runCatching { SyncBarrier.finish(dir) }.isFailure) // full 缺失不能删除 light
+    assertTrue(light.exists())
+    SyncBarrier.begin(dir)
+    assertTrue(runCatching { SyncBarrier.finish(dir, delete = { val ok = it.delete(); if (it == full) false else ok }) }.isFailure)
+    assertFalse(full.exists()) // delete 返回 false 不代表未删除
+    val msg = syncFailureMessage(java.io.IOException("故障"), SyncBarrier.Presence.UNKNOWN)
+    assertTrue(msg.contains("无法确认")); assertFalse(msg.contains("屏障仍保留"))
+    val absentMsg = syncFailureMessage(java.io.IOException("清理失败"), SyncBarrier.Presence.ABSENT)
+    assertTrue(absentMsg.contains("可能已部分写入")); assertFalse(absentMsg.contains("屏障仍保留"))
+  }
+
+  @Test fun 未知屏障阻止轻更新检查与落盘() = runBlocking {
+    val dir = File(tmp.newFolder(), "missing")
+    var calls = 0
+    val http = object : HttpText {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? { calls++; return null }
+    }
+    val light = LightUpdate(Gh(http, 0), dir)
+    assertNull(light.check("2026-10-01T00:00:00Z"))
+    assertTrue(light.lastFailWhy.contains("无法确认"))
+    assertNull(light.applyForTest(radioV1))
+    assertTrue(light.lastFailWhy.contains("无法确认"))
+    assertEquals(0, calls); assertFalse(dir.exists())
+  }
+
+  @Test fun 悬空符号链接不是缺失屏障() = runBlocking {
+    val dir = tmp.newFolder()
+    val marker = File(dir, "full-sync.pending")
+    try { java.nio.file.Files.createSymbolicLink(marker.toPath(), File(dir, "missing").toPath()) }
+    catch (_: java.io.IOException) { org.junit.Assume.assumeTrue("无法创建符号链接", false) }
+    catch (_: SecurityException) { org.junit.Assume.assumeTrue("无法创建符号链接", false) }
+    SyncBarrier.mutex.lock()
+    try {
+      assertEquals(SyncBarrier.Presence.PRESENT, SyncBarrier.probe(marker))
+      assertTrue(runCatching { SyncBarrier.begin(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(runCatching { SyncBarrier.finish(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(java.nio.file.Files.isSymbolicLink(marker.toPath()))
+    } finally { SyncBarrier.mutex.unlock() }
+  }
+
+  @Test fun 同步降级保留台标复核且绝不重放主库() = runBlocking {
+    val dir = tmp.newFolder()
+    val light = LightUpdate(Gh(FakeHttp(fullMap(logos = null)), 0), dir)
+    assertTrue(light.applyForTest(radioV1)!!.retryPending)
+    SyncBarrier.begin(dir)
+    val synced = radioV2 + "端内同步,http://local/1.mp3\r\n"
+    File(dir, "radio.txt").writeText(synced)
+    File(dir, "stamp.json").writeText("{\"commitIso\":\"2026-10-20T00:00:00Z\",\"meta\":false}")
+    SyncBarrier.prepareLogoRetry(dir, false); SyncBarrier.finish(dir)
+    assertTrue(SyncBarrier.logoRetryPending(dir))
+    assertTrue(logoRetryNotice(true).contains("可能"))
+    val restarted = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
+    assertNull(restarted.check("2026-10-20T00:00:00Z"))
+    assertEquals(synced, restarted.radioText())
+    SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, false); SyncBarrier.finish(dir)
+    assertTrue(SyncBarrier.logoRetryPending(dir))
+    SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, true); SyncBarrier.finish(dir)
+    assertFalse(SyncBarrier.logoRetryPending(dir))
+  }
+
+  @Test fun 台标标记创建失败及清除失败保留屏障() {
+    val dir = tmp.newFolder()
+    File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir)
+    injectRenameFail("full-sync-logo-retry")
+    assertTrue(runCatching { SyncBarrier.prepareLogoRetry(dir, false) }.isFailure)
+    assertTrue(SyncBarrier.active(dir)); assertTrue(File(dir, "light-update.pending").exists())
+    AtomicWriteTestHook.rename = null
+    SyncBarrier.prepareLogoRetry(dir, false)
+    assertTrue(runCatching { SyncBarrier.prepareLogoRetry(dir, true) { false } }.isFailure)
+    assertTrue(SyncBarrier.active(dir)); assertTrue(SyncBarrier.logoRetryPending(dir))
+  }
+
+  @Test fun logo成功后清标与清旧意图之间中断保守恢复() {
+    val dir = tmp.newFolder()
+    File(dir, "light-update.pending").writeText("pending")
+    SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, false)
+    SyncBarrier.prepareLogoRetry(dir, true) // logo 成功；清旧 light 前进程退出
+    assertFalse(SyncBarrier.logoRetryPending(dir)); assertTrue(SyncBarrier.active(dir))
+    SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, false); SyncBarrier.finish(dir)
+    assertTrue(SyncBarrier.logoRetryPending(dir)) // 新一轮降级保守提示，允许假阳性
+  }
+
+  @Test fun 真实端内同步降级转移提示且不会重放轻更新() = runBlocking {
+    val dir = tmp.newFolder()
+    val large = "华语音乐,#genre#\r\n" + (1..810).joinToString("\r\n") { "台$it,http://radio/$it.mp3" } + "\r\n"
+    File(dir, "radio.txt").writeText(large)
+    File(dir, "light-update.pending").writeText("pending")
+    val raw = object : RawHttp {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
+    }
+    val engine = SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir)
+    assertTrue(engine.run(large).ok)
+    assertTrue(SyncBarrier.logoRetryPending(dir))
+    assertFalse(File(dir, "light-update.pending").exists())
+    val synced = File(dir, "radio.txt").readText()
+    val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
+    assertNull(lu.check(lu.stamp()!!)); assertEquals(synced, lu.radioText())
+    assertTrue(logoRetryNotice(SyncBarrier.logoRetryPending(dir)).contains("可能"))
+  }
+
+  @Test fun 元数据失败后全同步无法凭台标恢复绑定() = runBlocking {
+    val dir = tmp.newFolder()
+    val large = "华语音乐,#genre#\r\n" + (1..810).joinToString("\r\n") { "台$it,http://radio/$it.mp3" } + "\r\n"
+    val lu = LightUpdate(Gh(FakeHttp(fullMap(radio = large, meta = null)), 0), dir)
+    // 同库重试不产生新增名单，保留元数据失败后重试行为。
+    assertTrue(lu.applyForTest(large)!!.retryPending)
+    val raw = object : RawHttp {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
+    }
+    assertTrue(SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir).run(large).ok)
+    val h = lu.stampHashOk()
+    assertFalse(RadioMeta.bound(true, lu.metaText() != null, lu.stampMetaOk(), h.first, h.second))
+    assertTrue(SyncBarrier.logoRetryPending(dir))
+    SyncBarrier.begin(dir); SyncBarrier.prepareLogoRetry(dir, true); SyncBarrier.finish(dir)
+    assertFalse(SyncBarrier.logoRetryPending(dir))
+    val h2 = lu.stampHashOk()
+    assertFalse(RadioMeta.bound(true, lu.metaText() != null, lu.stampMetaOk(), h2.first, h2.second))
+  }
+
+  @Test fun 新增名单容量限制在真实入口写入前执行() = runBlocking {
+    fun radio(n: Int) = "华语音乐,#genre#\r\n" + (1..n).joinToString("\r\n") { "新台$it,http://radio/$it.mp3" } + "\r\n"
+    val cap = io.github.vjoy233.vradio.consts.C.ADDED_CHECK_CAP
+    val lightDir = tmp.newFolder()
+    File(lightDir, "radio.txt").writeText(radioV1)
+    File(lightDir, "stamp.json").writeText("old-stamp")
+    val lu = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap + 1))), 0), lightDir)
+    assertNull(lu.applyForTest(radioV1))
+    assertTrue(lu.lastFailWhy.contains("超过上限"))
+    assertEquals(radioV1, File(lightDir, "radio.txt").readText())
+    assertEquals("old-stamp", File(lightDir, "stamp.json").readText())
+    assertFalse(File(lightDir, "light-update.pending").exists())
+    val within = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap))), 0), tmp.newFolder())
+    assertEquals(cap, within.applyForTest(radioV1)!!.addedCheck.size)
+    val retry = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap + 1))), 0), tmp.newFolder())
+    assertTrue(retry.applyForTest(radio(cap + 1))!!.addedCheck.isEmpty())
+
+    val old = radio(810)
+    val dir = tmp.newFolder()
+    File(dir, "radio.txt").writeText(old)
+    File(dir, "stamp.json").writeText("old-stamp")
+    val upstream = radio(1311)
+    val cnUrl = "https://api.github.com/repos/gaotianliuyun/gao/contents/radio.txt"
+    val raw = object : RawHttp {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
+    }
+    val logs = mutableListOf<String>()
+    val failure = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) { logs.add(it) } }.exceptionOrNull()
+    assertTrue(failure is IllegalStateException && failure.message!!.contains("超过上限"))
+    assertTrue(logs.any { it.contains("超过上限") })
+    assertEquals(old, File(dir, "radio.txt").readText())
+    assertEquals("old-stamp", File(dir, "stamp.json").readText())
+    assertFalse(SyncBarrier.active(dir))
+    assertEquals("同步未完成：${failure!!.message}", syncFailureMessage(failure as Exception, false))
+
+    // 旧屏障来自先前中断：本轮超限前未写入，旧屏障及轻更新阻断必须保留。
+    val marker = File(dir, "full-sync.pending")
+    marker.writeText("old-barrier")
+    val blocked = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) }.exceptionOrNull()!!
+    val message = syncFailureMessage(blocked as Exception, SyncBarrier.active(dir))
+    assertTrue(message.contains("未开始写入资产"))
+    assertTrue(message.contains("之前的同步屏障可能存在或状态无法确认"))
+    assertTrue(message.contains("之前的数据可能已部分写入"))
+    assertTrue(message.contains("重启应用以载入磁盘数据"))
+    assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
+    assertEquals("old-barrier", marker.readText())
+    assertEquals(old, File(dir, "radio.txt").readText())
+    assertEquals("old-stamp", File(dir, "stamp.json").readText())
+    val blockedLight = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
+    assertNull(blockedLight.check("2026-10-01T00:00:00Z"))
+    SyncBarrier.finish(dir)
+    val withinDir = tmp.newFolder()
+    File(withinDir, "radio.txt").writeText(old)
+    val withinSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to radio(1310))), 0), CheckStream(raw), withinDir).run(old)
+    assertTrue(withinSync.ok)
+    assertEquals(cap, withinSync.addedCheck.size)
+    val sameSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to old)), 0), CheckStream(raw), dir).run(old)
+    assertTrue(sameSync.ok)
+    assertTrue(sameSync.addedCheck.isEmpty())
+  }
+
+  @Test fun 合并不足下限旧屏障提示且保留() = runBlocking {
+    val dir = tmp.newFolder()
+    val old = "华语音乐,#genre#\r\n台,http://radio/1.mp3\r\n"
+    File(dir, "radio.txt").writeText(old)
+    val raw = object : RawHttp {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
+    }
+    val engine = SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir)
+    val plain = engine.run(old)
+    assertFalse(plain.ok); assertFalse(plain.oldBarrier)
+    assertEquals("同步失败：合并结果异常，已保留原列表", syncAbortedMessage(plain.oldBarrier))
+    val marker = File(dir, "full-sync.pending"); marker.writeText("old-barrier")
+    val blocked = engine.run(old)
+    assertFalse(blocked.ok); assertTrue(blocked.oldBarrier)
+    val message = syncAbortedMessage(blocked.oldBarrier)
+    assertTrue(message.contains("本次未开始写入资产"))
+    assertTrue(message.contains("之前的同步屏障可能存在或状态无法确认"))
+    assertTrue(message.contains("之前的数据可能已部分写入"))
+    assertTrue(message.contains("重启应用以载入磁盘数据"))
+    assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
+    assertEquals("old-barrier", marker.readText()); assertEquals(old, File(dir, "radio.txt").readText())
+    assertNull(LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir).check("2026-10-01T00:00:00Z"))
+  }
+
+  @Test fun 元数据可用需解析成功且见证通过() {
+    assertTrue(metadataUnavailable(false, true)) // assets 来源一致但文件缺失或非法
+    assertTrue(metadataUnavailable(false, false))
+    assertTrue(metadataUnavailable(true, false)) // 存在且解析成功但见证不成立
+    assertFalse(metadataUnavailable(true, true))
+    assertTrue(metadataUnavailable(RadioMeta.parse(null) != null, true))
+    assertTrue(metadataUnavailable(RadioMeta.parse("invalid") != null, true))
+    val empty = RadioMeta.parse("{\"v\":1,\"stations\":{}}")
+    assertNotNull(empty); assertTrue(empty!!.stations.isEmpty())
+    assertFalse(metadataUnavailable(true, true))
   }
 
 }

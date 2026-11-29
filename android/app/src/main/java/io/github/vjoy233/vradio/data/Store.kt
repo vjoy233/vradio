@@ -2,15 +2,18 @@ package io.github.vjoy233.vradio.data
 
 import io.github.vjoy233.vradio.consts.C
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 
-/* 存储收敛层（对标 store.js，安卓单进程大幅简化）：无 rev 发号/脏标记/多标签广播——白名单 13 键 +
-   tmp+rename 原子落盘即全部。get/set 值恒为 JSON 字符串（与 Web localStorage 镜像 / data/store.json 完全同格式），
-   是 radio.* 持久键的唯一读写出口（player 层的 volperst/srcmem2 也走这里）。
-   ⚠ 新增任何 radio.* 持久键必须同步扩 consts.C.KEYS 与 Web 侧 store.js KEYS / server.js STORE_KEYS（两侧契约）。 */
+/* radio.* 的唯一持久化出口。初读失败时磁盘内容未知，整进程保持只读封锁；
+   不以空内存重试覆盖，也不允许把空快照当作备份导出。 */
 object Store {
   private var file: File? = null
   private val mem = HashMap<String, String>()
+  private var unknown = JSONObject()
+  private var trusted = false
   // Non-zero random-ish epoch avoids ABA across init()/directory switches; monotonic thereafter.
   private var version = System.nanoTime().let { if (it == Long.MAX_VALUE) 1L else it }
   private fun canBump() = version != Long.MAX_VALUE
@@ -24,35 +27,51 @@ object Store {
   data class ApplyResult(val outcome: ApplyOutcome, val version: Long) { val ok get() = outcome == ApplyOutcome.SUCCESS }
 
   @Synchronized
-  fun init(dir: File) { // VRadioApp.onCreate 调一次（重复 init = 换目录重载，测试用）
-    if (!canBump()) return
-    dir.mkdirs()
+  fun init(dir: File) {
+    if (!canBump()) { trusted = false; return }
+    bumpVersion()
     file = File(dir, "store.json")
     mem.clear()
-    bumpVersion()
-    val f = file ?: return
-    if (!f.exists()) return
-    val o = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return // 坏 JSON 视为空库（Web 同款容错）
-    for (k in o.keys()) {
-      if (k !in C.KEYS) continue // 白名单外键不载入
-      val v = o.opt(k)
-      if (v is String) mem[k] = v
+    unknown = JSONObject()
+    trusted = false
+    try {
+      check(Files.readAttributes(dir.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java).isDirectory) { "store 目录不可用" }
+      val text = try { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(Files.readAllBytes(file!!.toPath()))).toString() }
+                 catch (e: NoSuchFileException) {
+                   if (!Files.notExists(file!!.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw e
+                   trusted = true; return
+                 }
+      val tokener = JSONTokener(text)
+      val o = tokener.nextValue() as? JSONObject ?: error("store 根节点不是对象")
+      check(tokener.nextClean() == '\u0000') { "store 对象后有多余内容" }
+      val loaded = HashMap<String, String>()
+      for (k in o.keys()) {
+        val v = o.opt(k)
+        if (k !in C.KEYS) { unknown.put(k, v); continue }
+        // 已知键的未知值无法安全解释或覆盖（启动重绑定会重写这些键）。
+        check(v is String) { "store 已知键值不是字符串" }
+        loaded[k] = v
+      }
+      mem.putAll(loaded)
+      trusted = true
+    } catch (e: Exception) {
+      println("[vradio] store.json 初读失败，已禁止覆盖: $e")
     }
   }
 
-  @Synchronized
-  fun get(k: String): String? = mem[k]
+  @Synchronized fun isTrusted(): Boolean = trusted
+  @Synchronized fun get(k: String): String? = mem[k]
 
   @Synchronized
-  fun set(k: String, v: String) { if (!canBump()) return; mem[k] = v; bumpVersion(); persist() }
+  fun set(k: String, v: String) { if (!trusted || !canBump()) return; mem[k] = v; bumpVersion(); persist() }
 
   @Synchronized
-  fun remove(k: String) { if (!canBump()) return; mem.remove(k); bumpVersion(); persist() }
+  fun remove(k: String) { if (!trusted || !canBump()) return; mem.remove(k); bumpVersion(); persist() }
 
   /** 单键 copy-on-write：不改变 set/remove 旧语义，调用方可观察真实落盘结果。 */
   @Synchronized
   fun setChecked(k: String, v: String): Boolean {
-    if (file == null || !canBump()) return false
+    if (!trusted || file == null || !canBump()) return false
     val had = mem.containsKey(k); val old = mem[k]
     mem[k] = v
     bumpVersion()
@@ -63,7 +82,7 @@ object Store {
 
   @Synchronized
   fun removeChecked(k: String): Boolean {
-    if (file == null || !canBump()) return false
+    if (!trusted || file == null || !canBump()) return false
     val had = mem.containsKey(k); val old = mem[k]
     mem.remove(k)
     bumpVersion()
@@ -81,9 +100,10 @@ object Store {
   fun snapshotVersioned(): VersionedSnapshot = VersionedSnapshot(snapshotLocked(), version)
 
   @Synchronized
-  fun versionIs(expected: Long): Boolean = version == expected
+  fun versionIs(expected: Long): Boolean = trusted && version == expected
 
   private fun snapshotLocked(): Map<String, String> {
+    check(trusted) { "store 初读失败，不能导出未知数据" }
     val o = LinkedHashMap<String, String>()
     for (k in C.KEYS) mem[k]?.let { o[k] = it }
     return o
@@ -91,7 +111,7 @@ object Store {
 
   @Synchronized
   fun applyAllCheckedIfVersion(data: Map<String, String>, expectedVersion: Long): ApplyResult {
-    if (file == null) return ApplyResult(ApplyOutcome.NOT_INITIALIZED, version)
+    if (!trusted || file == null) return ApplyResult(ApplyOutcome.NOT_INITIALIZED, version)
     if (version != expectedVersion) return ApplyResult(ApplyOutcome.CONFLICT, version)
     if (version == Long.MAX_VALUE) return ApplyResult(ApplyOutcome.WRITE_FAILED, version)
     val old = HashMap(mem)
@@ -104,7 +124,7 @@ object Store {
 
   @Synchronized
   fun restoreIfVersion(data: Map<String, String>, expectedVersion: Long): Boolean {
-    if (version != expectedVersion || file == null || !canBump()) return false
+    if (!trusted || version != expectedVersion || file == null || !canBump()) return false
     val old = HashMap(mem)
     for (k in C.KEYS) { val v = data[k]; if (v != null) mem[k] = v else mem.remove(k) }
     if (persist()) { bumpVersion(); return true }
@@ -114,7 +134,7 @@ object Store {
 
   @Synchronized
   fun applyAll(data: Map<String, String>) { // 导入恢复（app.js importAll 同语义）：白名单键有值写入/缺键 remove
-    if (!canBump()) return
+    if (!trusted || !canBump()) return
     for (k in C.KEYS) {
       val v = data[k]
       if (v != null) mem[k] = v else mem.remove(k)
@@ -125,7 +145,7 @@ object Store {
 
   @Synchronized
   fun applyAllChecked(data: Map<String, String>): Boolean { // 备份事务专用：真实落盘失败时内存也回滚，避免假成功/半事务
-    if (file == null || !canBump()) return false                    // 未 init 或版本耗尽不得修改内存
+    if (!trusted || file == null || !canBump()) return false                    // 未 init 或版本耗尽不得修改内存
     val old = HashMap(mem)                                          // 锁内保存完整快照（含白名单外/其他既有键）
     for (k in C.KEYS) {
       val v = data[k]
@@ -138,9 +158,12 @@ object Store {
   }
 
   private fun persist(): Boolean { // 全量落盘：tmp+rename 原子写，进程写一半被杀不丢收藏（A3 纪律）。
-    val f = file ?: return true // 普通 set 旧语义：未 init 仅内存
+    if (!trusted) return false
+    val f = file ?: return false
     return runCatching {        // 单进程低频写，不做 debounce（Web 的 300ms 攒批是音量条连写护栏，安卓侧同场景写入量毫秒级）
-      writeTextAtomic(f, JSONObject(mem).toString())          // AIbot P2-6：统一原子写实现（含 rename 拒绝降级）
+      val out = JSONObject(unknown.toString())
+      for ((k, v) in mem) if (k in C.KEYS) out.put(k, v)
+      writeTextAtomic(f, out.toString())
       true
     }.getOrElse {
       println("[vradio] store.json 落盘失败（内存态仍在，下次写入重试）: $it")

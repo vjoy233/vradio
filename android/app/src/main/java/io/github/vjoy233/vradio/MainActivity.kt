@@ -9,6 +9,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import io.github.vjoy233.vradio.data.Store
 import androidx.lifecycle.ViewModelProvider
 import io.github.vjoy233.vradio.ui.AppRoot
 import io.github.vjoy233.vradio.ui.AppVm
@@ -24,6 +31,11 @@ class MainActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     preferHighRefreshRate()
+    // 未知磁盘不可作为空库运行：阻断全部 UI / intent / 导入导出，进程重启后才重新读取。
+    if (!Store.isTrusted()) {
+      setContent { MaterialTheme { Text("存储无法安全读取或格式不受支持，已停止操作以避免覆盖；请勿清除应用数据；排查后在系统设置强行停止应用再打开。", Modifier.fillMaxSize().padding(24.dp)) } }
+      return
+    }
     reqNotif = {
       val sp = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
       if (Build.VERSION.SDK_INT >= 33 && !sp.getBoolean(PREF_ASKED, false)) {
@@ -41,12 +53,12 @@ class MainActivity : ComponentActivity() {
 
   override fun onNewIntent(intent: Intent) {   // singleTask 热启动（app 在后台/桌面快捷方式二连点）
     super.onNewIntent(intent)
-    ViewModelProvider(this)[AppVm::class.java].handleIntent(intent)
+    if (Store.isTrusted()) ViewModelProvider(this)[AppVm::class.java].handleIntent(intent)
   }
 
   override fun onStop() {   // 页面隐藏：B3-B 收听统计 flush（Web visibilitychange 同款时机；开关关时 no-op）
     super.onStop()
-    runCatching { ViewModelProvider(this)[AppVm::class.java].onAppHidden() }
+    if (Store.isTrusted()) runCatching { ViewModelProvider(this)[AppVm::class.java].onAppHidden() }
   }
 
   /* 高刷新率：不申请时国产 ROM 常对非白名单 app 限速 60Hz。取该屏 supportedModes

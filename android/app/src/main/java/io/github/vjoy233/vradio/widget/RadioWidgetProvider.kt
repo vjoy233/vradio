@@ -45,6 +45,7 @@ class RadioWidgetProvider : AppWidgetProvider() {
 
   override fun onReceive(context: Context, intent: Intent) {
     super.onReceive(context, intent)   // APPWIDGET_UPDATE/DELETED 等系统面走默认分发
+    if (!Store.isTrusted()) { WidgetPush.updateAll(context); return }
     when (intent.action) {
       ACTION_PLAY_PAUSE -> WidgetCommands.toggle(context)
       ACTION_NEXT -> WidgetCommands.stepFav(context, 1)
@@ -164,16 +165,17 @@ private object RemoteViewsBuilder {
 
   fun build(ctx: Context, s: WidgetState): android.widget.RemoteViews {
     val v = android.widget.RemoteViews(ctx.packageName, R.layout.widget_radio)
-    v.setTextViewText(R.id.w_name, WidgetState.title(s))
-    v.setTextViewText(R.id.w_song, WidgetState.line2(s))
+    val failed = !Store.isTrusted()
+    v.setTextViewText(R.id.w_name, if (failed) "存储读取失败" else WidgetState.title(s))
+    v.setTextViewText(R.id.w_song, if (failed) "点击打开应用查看" else WidgetState.line2(s))
     v.setTextViewText(R.id.w_letter, WidgetState.letter(s))
     v.setInt(R.id.w_letter, "setBackgroundColor", blockColor(s))   // 首字母色块（phParams 同款色相 hash，同台同色）
     v.setImageViewResource(R.id.w_play, if (s.st == PState.PLAYING) R.drawable.ic_widget_pause else R.drawable.ic_widget_play)
     // 点击面：根容器（非按钮区）= 打开应用；三按钮 = 固定 action 广播（FLAG_IMMUTABLE，无外部内容）
     v.setOnClickPendingIntent(R.id.w_root, openApp(ctx))
-    v.setOnClickPendingIntent(R.id.w_play, broadcast(ctx, RadioWidgetProvider.ACTION_PLAY_PAUSE, 1))
-    v.setOnClickPendingIntent(R.id.w_next, broadcast(ctx, RadioWidgetProvider.ACTION_NEXT, 2))
-    v.setOnClickPendingIntent(R.id.w_prev, broadcast(ctx, RadioWidgetProvider.ACTION_PREV, 3))
+    v.setOnClickPendingIntent(R.id.w_play, if (failed) openApp(ctx) else broadcast(ctx, RadioWidgetProvider.ACTION_PLAY_PAUSE, 1))
+    v.setOnClickPendingIntent(R.id.w_next, if (failed) openApp(ctx) else broadcast(ctx, RadioWidgetProvider.ACTION_NEXT, 2))
+    v.setOnClickPendingIntent(R.id.w_prev, if (failed) openApp(ctx) else broadcast(ctx, RadioWidgetProvider.ACTION_PREV, 3))
     return v
   }
 

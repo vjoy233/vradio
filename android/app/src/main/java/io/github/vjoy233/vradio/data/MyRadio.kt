@@ -17,6 +17,39 @@ class MyRadio(private val dir: File) {
 
   fun readText(): String = if (file.exists()) runCatching { file.readText() }.getOrDefault("") else ""
 
+  // 仅供备份导入：不存在与读取失败严格区分；非法 UTF-8 也不能作为可信回滚快照。
+  sealed class ImportSnapshot {
+    object Missing : ImportSnapshot()
+    class Present(val text: String) : ImportSnapshot()
+  }
+
+  fun captureImport(): ImportSnapshot = try {
+    val bytes = java.nio.file.Files.readAllBytes(file.toPath())
+    val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+    ImportSnapshot.Present(text)
+  } catch (e: java.nio.file.NoSuchFileException) {
+    // 父目录异常不是目标文件不存在；不要把无法确认的状态当作可回滚的缺文件。
+    val attrs = java.nio.file.Files.readAttributes(dir.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java)
+    if (!attrs.isDirectory) throw e
+    ImportSnapshot.Missing
+  }
+
+  // 捕获失败时不进入提交回调，因此任何 apply 都不会执行；v1 不读也不回滚 my。
+  @Synchronized
+  fun withImportSnapshot(my: List<String>?, commit: (ImportSnapshot?) -> String?): String? {
+    val snapshot = if (my == null) null else try { captureImport() } catch (e: Exception) {
+      return "个人电台快照读取失败：${e.message ?: e.javaClass.simpleName}"
+    }
+    return commit(snapshot)
+  }
+
+  fun restoreImport(snapshot: ImportSnapshot) {
+    when (snapshot) {
+      is ImportSnapshot.Present -> { if (!write(snapshot.text)) throw java.io.IOException("个人电台快照恢复写入失败") }
+      ImportSnapshot.Missing -> { java.nio.file.Files.deleteIfExists(file.toPath()) }
+    }
+  }
+
   fun read(): List<Station> = RadioTxt.parse(readText())
 
   /* v2 备份导入恢复（全量覆盖）：行数 500/64KB 封顶内才收；统一 CRLF + 收尾换行 */

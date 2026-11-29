@@ -12,7 +12,9 @@ class VRadioApp : Application() {
   override fun onCreate() {
     super.onCreate()
     Store.init(filesDir)
-    PlayerHolder.ensure(this)
-    WidgetCommands.wireFallback(this)
+    if (Store.isTrusted()) {
+      PlayerHolder.ensure(this)
+      WidgetCommands.wireFallback(this)
+    }
   }
 }

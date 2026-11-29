@@ -1335,7 +1335,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         val d = withContext(Dispatchers.IO) { engine.run(lib.mainText) }
         refreshHealthScopeWarning()
         if (!d.ok) {
-          syncMsg.value = "同步失败：合并结果异常，已保留原列表"; toast(syncMsg.value); return@launch
+          syncMsg.value = syncAbortedMessage(d.oldBarrier); toast(syncMsg.value); return@launch
         }
         val texts = withContext(Dispatchers.IO) { light.radioText() to light.logosText() }
         texts.first?.let { lib.mainText = it }
@@ -1354,7 +1354,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         pointGone(before)
         if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4
       } catch (e: Exception) {
-        syncMsg.value = syncFailureMessage(e.message ?: "网络错误", java.io.File(ctx.filesDir, "full-sync.pending").exists())
+        syncMsg.value = syncFailureMessage(e, io.github.vjoy233.vradio.sync.SyncBarrier.state(ctx.filesDir))
         toast(syncMsg.value)
       }
       finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry(); refreshHealthScopeWarning() } finally { syncBusy.value = false } } }
@@ -1540,7 +1540,6 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
             val restoreL = pay.listenStats != null && sidecarChoice
             val storeSnap = Store.snapshotVersioned()
             val snap = storeSnap.data
-            val myOld = myRadio.readText()
             val qSnap = if (restoreQ) quality.capture() else null
             val qData = if (restoreQ) pay.quality!!.optJSONObject("data") else null
             val lsSnap = if (restoreL) listenSidecar.load() else null   // 旧收听统计快照（磁盘态；回滚经同通道回写）
@@ -1552,11 +1551,12 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
                 val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
                 return listenSidecar.save(ListenStats.trim(st))
               }
+              myRadio.withImportSnapshot(pay.my) { myOld ->
               val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
                 applyStore = { Store.applyAllCheckedIfVersion(pay.data, storeSnap.version).let { r -> if (r.ok) { importStoreVersion = r.version; true } else { importStoreConflict = r.outcome == Store.ApplyOutcome.CONFLICT; false } } },
                 rollbackStore = { Store.restoreIfVersion(snap, importStoreVersion) },
                 applyMy = { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },
-                rollbackMy = { runCatching { myRadio.replace(myOld) }.getOrDefault(false) },
+                rollbackMy = { myOld == null || runCatching { myRadio.restoreImport(myOld); true }.getOrDefault(false) },
                 applyQuality = { qData == null || quality.replaceImport(qData) },
                 rollbackQuality = { qSnap == null || quality.restore(qSnap) },
                 applyListenStats = { lsData == null || lsApply() },
@@ -1565,8 +1565,9 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
               ), lsData)
               lib.myText = myRadio.readText()
               e
+              }
             }
-            if (err != null) { toast("导入失败：$err"); return@launch }
+            if (err != null) { toast("导入失败：$err" + if (err.startsWith("个人电台快照读取失败：")) "；未执行导入写入" else ""); return@launch }
             // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
             // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
             freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))

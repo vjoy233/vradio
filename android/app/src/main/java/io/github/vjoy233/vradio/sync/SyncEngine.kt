@@ -23,6 +23,9 @@ import kotlinx.coroutines.sync.withLock
 private val EU_CAT = ClassifyCn.EU_CAT
 private val INTL_CAT = ClassifyCn.INTL_CAT
 
+class AddedCheckLimitException(val oldBarrier: Boolean) : IllegalStateException(
+  "新增电台体检名单超过上限 ${C.ADDED_CHECK_CAP}，未开始写入资产")
+
 class SyncEngine(private val gh: Gh, private val check: CheckStream, private val filesDir: File) {
 
   companion object {
@@ -53,7 +56,8 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     val addedCheck: List<String>,    // 新增国内台（欧美两节过滤、500 封顶）——同步后增量体检名单
     val euKept: Int?, val euTotal: Int?,   // null=欧美获取失败保留旧分类
     val cnUpdated: Boolean,          // false=国内上游可疑/失败保留本地
-    val logosCount: Int)             // logos.txt 重写条数；-1=未重写
+    val logosCount: Int,             // logos.txt 重写条数；-1=未重写
+    val oldBarrier: Boolean = false) // 未写入即中止时，在锁内观察到的旧屏障
 
   /** m3u 条目（parseM3u 产物）：country=group-title；uuid = 72FM 注释行的电台 UUID（类型榜关联稳定键，比 URL 可靠）。 */
   private data class M3u(val country: String, val name: String, val url: String, val logo: String,
@@ -105,7 +109,26 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     // 4) 健全性检查 + 原子写盘
     if (after < MIN_TOTAL) {
       log("合并结果异常（仅 $after 台 < $MIN_TOTAL 下限），中止写盘，保留原文件")
-      return SyncResult(false, before, 0, 0, 0, emptyList(), emptyList(), emptyList(), emptyList(), null, null, cnUpdated, -1)
+      return SyncResult(false, before, 0, 0, 0, emptyList(), emptyList(), emptyList(), emptyList(), null, null, cnUpdated, -1, SyncBarrier.active(filesDir))
+    }
+    // 4.5) diff 摘要（N4/r2 ⑥）：按台名集合对比——分类变化不算（重分类是常规操作），改名 = 消失+新增如实呈现
+    val oldNames = entryNamesOf(oldSecs.flatMap { it.lines })
+    val neuNames = entryNamesOf(merged)
+    val addedNames = neuNames.filter { !oldNames.contains(it) }
+    val removedNames = oldNames.filter { !neuNames.contains(it) }
+    val addedSet = addedNames.toHashSet()
+    // 体检测名单（D4/R4）：新增台里的国内台（欧美两节同步期已逐个实测，跳过）；行序去重，超限则拒绝发布
+    val cnAdded = ArrayList<String>()
+    var secCat = ""
+    for (l in merged) {
+      if (l.endsWith("#genre#")) { secCat = l.removeSuffix(",#genre#"); continue }
+      if (secCat == EU_CAT || secCat == INTL_CAT) continue
+      val nm = l.substringBefore(',').trim()
+      if (nm.isNotEmpty() && addedSet.contains(nm) && !cnAdded.contains(nm)) cnAdded.add(nm)
+    }
+    if (cnAdded.size > C.ADDED_CHECK_CAP) {
+      log("新增电台体检名单超过上限 ${C.ADDED_CHECK_CAP}，中止写盘，保留原文件")
+      throw AddedCheckLimitException(SyncBarrier.active(filesDir))
     }
     val mergedText = merged.joinToString("\r\n") + "\r\n"
     // 写主库前立持久屏障；中断后轻更新不得用旧 pending 或旧 stamp 覆盖端内数据。
@@ -126,22 +149,6 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
       .put("radioHash", hashText(mergedText))
     if (cnUpdated && eu != null) stamp.put("freshnessProvenance", "device-full-sync").put("freshnessAt", System.currentTimeMillis())
     writeTextAtomic(File(filesDir, "stamp.json"), stamp.toString())
-    // 4.5) diff 摘要（N4/r2 ⑥）：按台名集合对比——分类变化不算（重分类是常规操作），改名 = 消失+新增如实呈现
-    val oldNames = entryNamesOf(oldSecs.flatMap { it.lines })
-    val neuNames = entryNamesOf(merged)
-    val addedNames = neuNames.filter { !oldNames.contains(it) }
-    val removedNames = oldNames.filter { !neuNames.contains(it) }
-    val addedSet = addedNames.toHashSet()
-    // 体检测名单（D4/R4）：新增台里的国内台（欧美两节同步期已逐个实测，跳过）；行序去重、500 封顶
-    val cnAdded = ArrayList<String>()
-    var secCat = ""
-    for (l in merged) {
-      if (l.endsWith("#genre#")) { secCat = l.removeSuffix(",#genre#"); continue }
-      if (secCat == EU_CAT || secCat == INTL_CAT) continue
-      val nm = l.substringBefore(',').trim()
-      if (nm.isNotEmpty() && addedSet.contains(nm) && !cnAdded.contains(nm)) cnAdded.add(nm)
-    }
-    if (cnAdded.size > C.ADDED_CHECK_CAP) cnAdded.subList(C.ADDED_CHECK_CAP, cnAdded.size).clear()
     // 消失台 URL 集合（收藏点名第二通道——URL 快照按身份公理仍对得上）；只收名单封顶内的台
     val oldUrlOf = HashMap<String, MutableList<String>>()
     for (l in oldSecs.flatMap { it.lines }) {

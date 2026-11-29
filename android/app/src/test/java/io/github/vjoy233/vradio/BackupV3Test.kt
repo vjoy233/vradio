@@ -334,11 +334,21 @@ class BackupV3Test {
     } finally { blocker.delete() }
   }
   @Test fun storeApplyAllCheckedRealWriteFailure() { // 真实写失败（AIbot 三轮 P1-2）：init 到不可建目录 → 落盘必败且可感知
-    val blocker = File.createTempFile("vradio-blocker", ".tmp"); blocker.deleteOnExit()
-    Store.init(File(blocker, "sub"))                       // 父路径是文件：mkdirs 失败 → 写入必失败
-    Store.set(C.K_VOL, "30")                               // set 吞失败路径不受影响（内存态仍在）
+    val target = File(dir, "store.json")
+    Store.init(dir)                                        // 先成功读取，再制造写盘失败
+    target.delete()
+    target.mkdir()
+    Store.set(C.K_VOL, "30")
     assertFalse(Store.applyAllChecked(mapOf(C.K_VOL to "90")))
     assertEquals("30", Store.get(C.K_VOL))                 // 失败时内存也回滚，避免事务假成功
+    val snap = Store.snapshot()
+    val err = Backup.commitImport(mapOf(C.K_VOL to "40"), null, null, Backup.ImportIO(
+      { Store.applyAllChecked(mapOf(C.K_VOL to "40")) }, { Store.applyAllChecked(snap) },
+      { true }, { true }, { true }, { true }))!!
+    assertEquals("30", Store.get(C.K_VOL))
+    assertTrue(err.contains("主数据持久化失败"))
+    assertTrue(err.contains("回滚失败或结果未知：主数据"))
+    target.delete()
     Store.init(dir)                                        // 恢复正常目录（不污染其它用例）
     assertTrue(Store.applyAllChecked(mapOf(C.K_VOL to "90")))
   }

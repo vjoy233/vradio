@@ -77,7 +77,8 @@ object Store {
     val f = file ?: return false
     return runCatching {
       val out = JSONObject(unknown.toString())
-      for ((k, v) in mem) out.put(k, v)
+      // 白名单外 set 只保留本进程内存语义，不覆盖或删除磁盘未知键。
+      for ((k, v) in mem) if (k in C.KEYS) out.put(k, v)
       writeTextAtomic(f, out.toString())
       true
     }.getOrElse {

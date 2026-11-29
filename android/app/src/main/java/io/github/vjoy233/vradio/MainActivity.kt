@@ -33,7 +33,7 @@ class MainActivity : ComponentActivity() {
     preferHighRefreshRate()
     // 未知磁盘不可作为空库运行：阻断全部 UI / intent / 导入导出，进程重启后才重新读取。
     if (!Store.isTrusted()) {
-      setContent { MaterialTheme { Text("存储读取失败，已停止操作以保护原有数据。请勿清除应用数据；检查设备存储后重新启动应用。", Modifier.fillMaxSize().padding(24.dp)) } }
+      setContent { MaterialTheme { Text("存储无法安全读取或格式不受支持，已停止操作以避免覆盖；请勿清除应用数据；排查后在系统设置强行停止应用再打开。", Modifier.fillMaxSize().padding(24.dp)) } }
       return
     }
     reqNotif = {

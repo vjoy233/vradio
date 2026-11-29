@@ -1321,7 +1321,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         pointGone(before)
         if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4
       } catch (e: Exception) {
-        syncMsg.value = syncFailureMessage(e, java.io.File(ctx.filesDir, "full-sync.pending").exists())
+        syncMsg.value = syncFailureMessage(e, io.github.vjoy233.vradio.sync.SyncBarrier.state(ctx.filesDir))
         toast(syncMsg.value)
       }
       finally { refreshLogoRetry(); syncBusy.value = false }

@@ -606,6 +606,91 @@ class LightUpdateTest {
     assertFalse(SyncBarrier.active(dir))
   }
 
+  @Test fun 屏障三态及故障拒绝清除() = runBlocking {
+    SyncBarrier.mutex.lock()
+    try {
+      val dir = tmp.newFolder()
+      val marker = File(dir, "full-sync.pending")
+      assertEquals(SyncBarrier.Presence.ABSENT, SyncBarrier.probe(marker))
+      assertEquals(SyncBarrier.Presence.UNKNOWN, SyncBarrier.probe(marker) { throw java.io.IOException("injected") })
+      assertEquals(SyncBarrier.Presence.UNKNOWN, SyncBarrier.probe(File(dir, "missing-parent/marker")))
+      marker.mkdir()
+      assertEquals(SyncBarrier.Presence.PRESENT, SyncBarrier.probe(marker))
+      assertTrue(runCatching { SyncBarrier.begin(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(marker.isDirectory)
+      marker.delete()
+      SyncBarrier.begin(dir)
+      val light = File(dir, "light-update.pending"); light.writeText("pending")
+      val unknownLight: (File) -> SyncBarrier.Presence = { if (it == light) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+      var deleted = false
+      assertTrue(runCatching { SyncBarrier.finish(dir, unknownLight) { deleted = true; it.delete() } }.exceptionOrNull() is java.io.IOException)
+      assertFalse(deleted); assertTrue(marker.isFile); assertTrue(light.isFile)
+      assertTrue(runCatching { SyncBarrier.prepareLogoRetry(dir, false, unknownLight) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(marker.isFile); assertTrue(light.isFile)
+      SyncBarrier.prepareLogoRetry(dir, false)
+      SyncBarrier.finish(dir)
+      assertTrue(SyncBarrier.logoRetryPending(dir))
+    } finally { SyncBarrier.mutex.unlock() }
+  }
+
+  @Test fun 最后删除屏障及未知结果不夸大保证() {
+    val dir = tmp.newFolder()
+    val full = File(dir, "full-sync.pending")
+    val light = File(dir, "light-update.pending")
+    SyncBarrier.begin(dir); light.writeText("pending")
+    val calls = mutableListOf<String>()
+    var fullChecks = 0
+    val unknownFull: (File) -> SyncBarrier.Presence = { if (it == full && ++fullChecks > 1) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+    assertTrue(runCatching { SyncBarrier.finish(dir, unknownFull) { calls.add(it.name); it.delete() } }.isFailure)
+    assertEquals(listOf("light-update.pending"), calls)
+    assertTrue(full.exists()); assertFalse(light.exists())
+    light.writeText("pending"); calls.clear()
+    var fullDeleted = false
+    val uncertainAfterDelete: (File) -> SyncBarrier.Presence = { if (it == full && fullDeleted) SyncBarrier.Presence.UNKNOWN else SyncBarrier.probe(it) }
+    assertTrue(runCatching { SyncBarrier.finish(dir, uncertainAfterDelete) { calls.add(it.name); val ok = it.delete(); if (it == full) fullDeleted = true; ok } }.isFailure)
+    assertEquals(listOf("light-update.pending", "full-sync.pending"), calls)
+    assertFalse(full.exists()) // 删除已生效但观察结果未知，不能声称屏障保留
+    light.writeText("pending")
+    assertTrue(runCatching { SyncBarrier.finish(dir) }.isFailure) // full 缺失不能删除 light
+    assertTrue(light.exists())
+    SyncBarrier.begin(dir)
+    assertTrue(runCatching { SyncBarrier.finish(dir, delete = { val ok = it.delete(); if (it == full) false else ok }) }.isFailure)
+    assertFalse(full.exists()) // delete 返回 false 不代表未删除
+    val msg = syncFailureMessage(java.io.IOException("故障"), SyncBarrier.Presence.UNKNOWN)
+    assertTrue(msg.contains("无法确认")); assertFalse(msg.contains("屏障仍保留"))
+    val absentMsg = syncFailureMessage(java.io.IOException("清理失败"), SyncBarrier.Presence.ABSENT)
+    assertTrue(absentMsg.contains("可能已部分写入")); assertFalse(absentMsg.contains("屏障仍保留"))
+  }
+
+  @Test fun 未知屏障阻止轻更新检查与落盘() = runBlocking {
+    val dir = File(tmp.newFolder(), "missing")
+    var calls = 0
+    val http = object : HttpText {
+      override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? { calls++; return null }
+    }
+    val light = LightUpdate(Gh(http, 0), dir)
+    assertNull(light.check("2026-10-01T00:00:00Z"))
+    assertTrue(light.lastFailWhy.contains("无法确认"))
+    assertNull(light.applyForTest(radioV1))
+    assertTrue(light.lastFailWhy.contains("无法确认"))
+    assertEquals(0, calls); assertFalse(dir.exists())
+  }
+
+  @Test fun 悬空符号链接不是缺失屏障() = runBlocking {
+    val dir = tmp.newFolder()
+    val marker = File(dir, "full-sync.pending")
+    try { java.nio.file.Files.createSymbolicLink(marker.toPath(), File(dir, "missing").toPath()) }
+    catch (_: java.io.IOException) { org.junit.Assume.assumeTrue("无法创建符号链接", false) }
+    catch (_: SecurityException) { org.junit.Assume.assumeTrue("无法创建符号链接", false) }
+    SyncBarrier.mutex.lock()
+    try {
+      assertEquals(SyncBarrier.Presence.PRESENT, SyncBarrier.probe(marker))
+      assertTrue(runCatching { SyncBarrier.begin(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(runCatching { SyncBarrier.finish(dir) }.exceptionOrNull() is java.io.IOException)
+      assertTrue(java.nio.file.Files.isSymbolicLink(marker.toPath()))
+    } finally { SyncBarrier.mutex.unlock() }
+  }
+
   @Test fun 同步降级保留台标复核且绝不重放主库() = runBlocking {
     val dir = tmp.newFolder()
     val light = LightUpdate(Gh(FakeHttp(fullMap(logos = null)), 0), dir)
@@ -727,8 +812,7 @@ class LightUpdateTest {
     val blocked = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) }.exceptionOrNull()!!
     val message = syncFailureMessage(blocked as Exception, SyncBarrier.active(dir))
     assertTrue(message.contains("未开始写入资产"))
-    assertTrue(message.contains("之前的同步屏障仍保留"))
-    assertTrue(message.contains("轻更新仍被阻止"))
+    assertTrue(message.contains("之前的同步屏障可能存在或状态无法确认"))
     assertTrue(message.contains("之前的数据可能已部分写入"))
     assertTrue(message.contains("重启应用以载入磁盘数据"))
     assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
@@ -764,8 +848,7 @@ class LightUpdateTest {
     assertFalse(blocked.ok); assertTrue(blocked.oldBarrier)
     val message = syncAbortedMessage(blocked.oldBarrier)
     assertTrue(message.contains("本次未开始写入资产"))
-    assertTrue(message.contains("之前的同步屏障仍保留"))
-    assertTrue(message.contains("轻更新仍被阻止"))
+    assertTrue(message.contains("之前的同步屏障可能存在或状态无法确认"))
     assertTrue(message.contains("之前的数据可能已部分写入"))
     assertTrue(message.contains("重启应用以载入磁盘数据"))
     assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))

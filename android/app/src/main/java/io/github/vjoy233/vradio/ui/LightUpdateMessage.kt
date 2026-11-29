@@ -52,11 +52,18 @@ fun syncFailureMessage(why: String, barrier: Boolean): String =
 
 fun syncFailureMessage(error: Exception, barrier: Boolean): String =
   if (error is AddedCheckLimitException && error.oldBarrier)
-    "同步未完成：${error.message}；之前的同步屏障仍保留，轻更新仍被阻止；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
+    "同步未完成：${error.message}；之前的同步屏障可能存在或状态无法确认；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
   else syncFailureMessage(error.message ?: "网络错误", barrier)
 
+internal fun syncFailureMessage(error: Exception, barrier: io.github.vjoy233.vradio.sync.SyncBarrier.Presence): String =
+  if (barrier == io.github.vjoy233.vradio.sync.SyncBarrier.Presence.UNKNOWN)
+    "同步未完成：${error.message ?: "网络错误"}；无法确认同步屏障状态，数据可能已部分写入，请检查存储并重启应用以载入磁盘数据，再重新执行端内同步"
+  else if (barrier == io.github.vjoy233.vradio.sync.SyncBarrier.Presence.ABSENT && error !is AddedCheckLimitException)
+    "同步未完成：${error.message ?: "网络错误"}；数据可能已部分写入，请重启应用以载入磁盘数据，再重新执行端内同步"
+  else syncFailureMessage(error, barrier == io.github.vjoy233.vradio.sync.SyncBarrier.Presence.PRESENT)
+
 fun syncAbortedMessage(barrier: Boolean): String =
-  if (barrier) "同步失败：合并结果异常，本次未开始写入资产；之前的同步屏障仍保留，轻更新仍被阻止；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
+  if (barrier) "同步失败：合并结果异常，本次未开始写入资产；之前的同步屏障可能存在或状态无法确认；之前的数据可能已部分写入，请重启应用以载入磁盘数据；简单重试端内同步可能仍无法恢复"
   else "同步失败：合并结果异常，已保留原列表"
 
 fun logoRetryNotice(pending: Boolean): String =

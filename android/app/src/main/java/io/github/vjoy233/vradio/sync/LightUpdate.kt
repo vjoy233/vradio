@@ -44,7 +44,11 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
   private suspend fun checkLocked(localStampIso: String): String? {
     checkedGeneration = null; checkedBase = null
     lastFailWhy = ""
-    if (SyncBarrier.active(filesDir)) { lastFailWhy = "端内同步未完成，请重新执行端内同步后再检查轻更新"; return null }
+    when (SyncBarrier.state(filesDir)) {
+      SyncBarrier.Presence.PRESENT -> { lastFailWhy = "端内同步未完成，请重新执行端内同步后再检查轻更新"; return null }
+      SyncBarrier.Presence.UNKNOWN -> { lastFailWhy = "无法确认端内同步屏障状态，请检查存储后重试"; return null }
+      SyncBarrier.Presence.ABSENT -> Unit
+    }
     val generation = SyncBarrier.generation.get()
     val latest = latestIso() ?: run { lastFailWhy = "GitHub 不可达（api.github.com，检查网络或稍后再试）"; return null }
     val eligible = File(filesDir, "light-update.pending").exists() || iso(latest) > iso(localStampIso)
@@ -75,7 +79,11 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     if (checked != null && checked != SyncBarrier.generation.get()) {
       lastFailWhy = "端内同步已改变数据，请重新检查更新"; return null
     }
-    if (SyncBarrier.active(filesDir)) { lastFailWhy = "端内同步未完成，请重新执行端内同步后再尝试轻更新"; return null }
+    when (SyncBarrier.state(filesDir)) {
+      SyncBarrier.Presence.PRESENT -> { lastFailWhy = "端内同步未完成，请重新执行端内同步后再尝试轻更新"; return null }
+      SyncBarrier.Presence.UNKNOWN -> { lastFailWhy = "无法确认端内同步屏障状态，请检查存储后重试"; return null }
+      SyncBarrier.Presence.ABSENT -> Unit
+    }
     val commitIso = latestIso() ?: run { lastFailWhy = "GitHub 不可达（api.github.com，检查网络或稍后再试）"; return null }
     if (base != null && !File(filesDir, "light-update.pending").exists() &&
         iso(commitIso) <= iso(stamp() ?: base)) {

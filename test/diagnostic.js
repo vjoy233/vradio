@@ -23,7 +23,7 @@ const freePort = () => new Promise((resolve, reject) => {
 const BIG = Buffer.alloc(12000, 1), SEG = Buffer.alloc(8000, 2), FAKE = Buffer.alloc(336, 3), SHORT = Buffer.alloc(100, 4), HTMLBIG = Buffer.from('<html>' + 'x'.repeat(9000) + '</html>'), HTMLSMALL = Buffer.from('<html>' + 'x'.repeat(300) + '</html>');
 const m3u8 = lines => lines.join('\n') + '\n';
 
-let deadPort = 0; // 空闲端口（建服后即关）：分片指向它 = 建连必拒
+let deadPort = 0, mappedHits = 0; // 空闲端口及 mapped 重定向目标命中计数
 const fixture = (port) => http.createServer((req, res) => {
   const p = req.url.split('?')[0];
   if (p === '/ok.mp3') { res.writeHead(200, { 'Content-Type': 'audio/mpeg' }); return res.end(BIG); }
@@ -44,6 +44,8 @@ const fixture = (port) => http.createServer((req, res) => {
   if (p === '/segshort.ts') { res.writeHead(200, { 'Content-Type': 'video/mp2t' }); return res.end(SHORT); }
   if (p === '/master.m3u8') { res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }); return res.end(m3u8(['#EXTM3U', `http://127.0.0.1:${port}/variant.m3u8`])); }
   if (p === '/variant.m3u8') { res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }); return res.end(m3u8(['#EXTM3U', `http://127.0.0.1:${port}/segok.ts`])); }
+  if (p === '/mapped-target') { mappedHits++; res.writeHead(200); return res.end(BIG); }
+  if (p === '/redirmapped') { res.writeHead(302, { Location: `http://[::ffff:127.0.0.1]:${port}/mapped-target` }); return res.end(); } // 公网形态入口跳至 mapped 回环
   if (p === '/redirbad') { res.writeHead(302, { Location: 'http://[::1' }); return res.end(); } // 畸形 Location 头（audit-r2 P2-1 同型）
   if (p === '/redirloop') { res.writeHead(302, { Location: `/redirloop?d=${(req.url.split('d=')[1] | 0) + 1}` }); return res.end(); } // 自指重定向 → 深度上限
   res.writeHead(404).end();
@@ -103,6 +105,24 @@ const shape = (d, url, code, okv) => {
   await ok('master → variant 递归解一层 → OK（url 回显原始地址）', () => probe('/master.m3u8', 'OK', true, d => assert.strictEqual(d.url, B + '/master.m3u8')));
 
   console.log('[3] 护栏与网络分支');
+  await ok('公网形态入口重定向到 IPv4-mapped 回环 → 真字符串护栏逐跳拒绝', async () => {
+    const entry = `http://public-entry.example:${port}/redirmapped`;
+    let lookups = 0, safeCalls = [];
+    const hook = {
+      safe: u => { safeCalls.push(u); return safeTarget(u); },
+      lookup: (host, opts, cb) => {
+        lookups++;
+        if (host !== 'public-entry.example') return cb(new Error('禁止非 fixture 解析'));
+        if (opts && opts.all) return cb(null, [{ address: '127.0.0.1', family: 4 }]);
+        cb(null, '127.0.0.1', 4);
+      },
+    };
+    const d = await checkDetail(entry, 0, { timeout: 2500, testHook: hook });
+    shape(d, entry, 'REDIRECT_REJECTED', false);
+    assert.ok(safeCalls.some(u => typeof u === 'string' && u.includes('[::ffff:7f00:1]')), '重定向目标须经过真实 safeTarget');
+    assert.strictEqual(lookups, 1, '仅入口可解析，禁止额外域名解析');
+    assert.strictEqual(mappedHits, 0, '不得向重定向目标建连');
+  });
   await ok('畸形重定向（Location: http://[::1）→ REDIRECT_REJECTED（tryUrl 归 null 不抛）', () => probe('/redirbad', 'REDIRECT_REJECTED', false));
   await ok('重定向深度上限（自指循环）→ REDIRECT_REJECTED', () => probe('/redirloop', 'REDIRECT_REJECTED', false));
   await ok('网络失败（连不上端口）→ NETWORK（httpStatus=0/contentType 空）', async () => {

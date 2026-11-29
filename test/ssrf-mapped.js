@@ -31,6 +31,23 @@ async function main() {
     let calls = 0;
     guardLookup('fixture.invalid', { all: true }, e => { calls++; assert.match(e.message, /目标解析地址非法/); });
     assert.strictEqual(calls, 1, '异常地址应恰好回调一次');
+    for (const result of [
+      [undefined, 4], ['', 4], [8, 4], ['127.0.0.1', 6],
+    ]) {
+      dns.lookup = (host, opts, cb) => cb(null, result[0], result[1]);
+      calls = 0;
+      guardLookup('fixture.invalid', {}, e => { calls++; assert.match(e.message, /目标解析地址非法/); });
+      assert.strictEqual(calls, 1, '异常单值地址应恰好回调一次');
+    }
+    for (const result of [
+      undefined, [], [{ address: undefined, family: 4 }], [{ address: '', family: 4 }],
+      [{ address: 2130706433, family: 4 }], [{ address: '127.0.0.1', family: 6 }],
+    ]) {
+      dns.lookup = (host, opts, cb) => cb(null, result);
+      calls = 0;
+      guardLookup('fixture.invalid', { all: true }, e => { calls++; assert.match(e.message, /目标解析地址非法/); });
+      assert.strictEqual(calls, 1, '异常 all 地址应恰好回调一次');
+    }
     for (const ip of ['8.8.8.8', '127.0.0.1']) {
       dns.lookup = (host, opts, cb) => cb(null, ip, 4);
       calls = 0;

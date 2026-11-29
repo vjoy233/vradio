@@ -267,6 +267,63 @@ class LibraryTest {
     assertEquals(listOf("http://a/1"), l.healthMarks["华语音乐|新名"]!!.u)
   }
 
+  // characterization：记录现行语义，不表示冲突解析或导入行为是安全保证。
+  @Test fun healthRebindPrefersKeyThenUsesAnyUrlAndPersistsFields() {
+    val l = lib("分类,#genre#\n甲,http://a/1\n乙,http://b/1\n乙,http://b/2")
+    l.reload()
+    // 键与 URL 冲突时现行键优先可能错绑；这是现状而非正确性保证，修复时应同步更新测试。
+    l.healthMarks["分类|甲"] = HealthEntry(listOf("http://b/2"), 101, 51, 4, 1)
+    l.healthMarks["旧|乙"] = HealthEntry(listOf("http://b/2"), 102, 52, 3, 0)
+    l.rebind()
+    assertEquals(HealthEntry(listOf("http://a/1"), 101, 51, 4, 1), l.healthMarks["分类|甲"])
+    assertEquals(HealthEntry(listOf("http://b/1", "http://b/2"), 102, 52, 3, 0), l.healthMarks["分类|乙"])
+    assertEquals("dead", l.resolve("分类|甲")?.health)
+    assertEquals("dead", l.resolve("分类|乙")?.health)
+    val disk = org.json.JSONObject(Store.get("radio.health")!!)
+    assertEquals(51L, disk.getJSONObject("分类|甲").getLong("t0"))
+    assertEquals(4, disk.getJSONObject("分类|甲").getInt("n"))
+    assertEquals(1, disk.getJSONObject("分类|甲").getInt("perm"))
+    Store.init(dir) // 模拟独立 Store 重载，验证回绑结果实际持久化
+    val reopened = lib("分类,#genre#\n甲,http://a/1\n乙,http://b/1\n乙,http://b/2")
+    reopened.reload()
+    assertEquals(l.healthMarks, reopened.healthMarks)
+  }
+
+  // 永久孤儿满 90 天也清理是现行行为而非规范；若修复此行为应同步更新测试。
+  @Test fun healthOrphanBoundaryUsesT0EvenForPermanentEntries() {
+    val day = 86400000L
+    val now = 200 * day
+    val l = lib(clock = { now })
+    l.reload()
+    l.healthMarks["旧|保留"] = HealthEntry(listOf("http://gone/1"), now, now - 90 * day + 1, 1, 1)
+    l.healthMarks["旧|清理"] = HealthEntry(listOf("http://gone/2"), now, now - 90 * day, 1, 1)
+    l.rebind()
+    assertTrue(l.healthMarks.containsKey("旧|保留"))
+    assertFalse(l.healthMarks.containsKey("旧|清理"))
+  }
+
+  @Test fun reloadStoreRebindsImportedStateButDoesNotApplyImportedCfg() {
+    val l = lib("分类,#genre#\n甲,http://a/1\n乙,http://b/1")
+    l.reload()
+    l.healthMarks["分类|甲"] = HealthEntry(listOf("http://a/1"), 100, 100, 1, 0)
+    l.applyHealthToStations()
+    Store.applyAll(mapOf(
+      "radio.health" to """{"旧|乙":{"u":["http://b/1"],"t":200,"t0":150,"n":2,"perm":1}}""",
+      "radio.favs" to """[{"k":"旧|乙","u":["http://b/1"]}]""",
+      "radio.cfg" to """{"names":{"http://b/1":"新名"}}"""
+    ))
+    l.reloadStore()
+    assertNull(l.resolve("分类|甲")?.health)
+    assertEquals("dead", l.resolve("分类|乙")?.health)
+    assertEquals(HealthEntry(listOf("http://b/1"), 200, 150, 2, 1), l.healthMarks["分类|乙"])
+    assertEquals("分类|乙", l.favs.single().k)
+    assertEquals("新名", l.cfg.names["http://b/1"])
+    assertNull(l.resolve("分类|新名")) // reloadStore 只加载 cfg，不执行 applyCfg
+    l.reapplyCfg()
+    assertEquals("dead", l.resolve("分类|新名")?.health)
+    assertEquals("分类|新名", l.favs.single().k)
+  }
+
   // —— N2 m3u 泛导入分流（partitionImport；AIbot P1-1 修复回归锚：分流先于收藏变异，库外台不被遮蔽） ——
 
   @Test fun partitionImportKeyAndUrlHits() { // 键命中与 URL 兜底都归收藏恢复面；命中的是库内台对象（分类/键以库为准，

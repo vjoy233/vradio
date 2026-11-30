@@ -19,9 +19,10 @@ class Gh(private val http: HttpText, private val retryDelayMs: Long = 1500L) {
 
   /** 取仓库文件原文：contents API + Accept vnd.github.raw + 4MB 封顶 + body>100 校验（update-sources.js:146-157）。
    *  与 JS 差异：端上无 gh CLI 回退（JS 失败回退 gh api --jq），失败重试一次后仍 null 由 UI 明示 toast。 */
-  suspend fun file(repo: String, path: String): String? {
-    var r = fetchFile(repo, path)
-    if (r == null) { delay(retryDelayMs); r = fetchFile(repo, path) }
+  suspend fun file(repo: String, path: String, ref: String? = null): String? {
+    val target = path + (ref?.let { "?ref=$it" } ?: "")
+    var r = fetchFile(repo, target)
+    if (r == null) { delay(retryDelayMs); r = fetchFile(repo, target) }
     return r
   }
 
@@ -32,18 +33,21 @@ class Gh(private val http: HttpText, private val retryDelayMs: Long = 1500L) {
 
   /** 路径最近一次提交时刻（ISO8601，D7 判新旧用）：/commits?path=…&per_page=1 → commit.committer.date。
    *  同款失败重试一次。 */
-  suspend fun lastCommitIso(repo: String, path: String): String? {
+  data class Commit(val iso: String, val sha: String) { val pinned get() = sha.matches(Regex("[0-9a-f]{40}")) }
+  suspend fun lastCommitIso(repo: String, path: String): String? = lastCommit(repo, path)?.iso
+  suspend fun lastCommit(repo: String, path: String): Commit? {
     var r = fetchCommit(repo, path)
     if (r == null) { delay(retryDelayMs); r = fetchCommit(repo, path) }
     return r
   }
 
-  private suspend fun fetchCommit(repo: String, path: String): String? {
+  private suspend fun fetchCommit(repo: String, path: String): Commit? {
     val t = http.get("$API/repos/$repo/commits?path=$path&per_page=1",
       C.GH_TIMEOUT_MS, 1L shl 20, mapOf("Accept" to "application/vnd.github+json")) ?: return null
     val arr = try { JSONArray(t) } catch (_: Exception) { return null }
-    return arr.optJSONObject(0)?.optJSONObject("commit")?.optJSONObject("committer")
-      ?.optString("date", "")?.takeIf { it.isNotEmpty() }
+    val first = arr.optJSONObject(0) ?: return null
+    val at = first.optJSONObject("commit")?.optJSONObject("committer")?.optString("date", "")?.takeIf { it.isNotEmpty() } ?: return null
+    return Commit(at, first.optString("sha"))
   }
 }
 

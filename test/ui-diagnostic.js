@@ -26,7 +26,7 @@ const respond = (req, url) => req.resolve({ ok: true, json: async () => ({ resul
   respond(oldReq, s.u[0]); await oldBulk; assert.equal(app.detail.loading, true); assert.equal(records.length, count);
   respond(newReq, s.u[1]); await newer; assert.equal(app.detail.loading, false); assert.equal(records.length, count + 1);
   records.pop(); // 保持后续计数断言不变
-  const next = app.checkStationSources(s), c2 = pending.shift(); c2.resolve({ status: 400, json: async () => ({ detail: '仅允许公网 http(s) 地址' }) }); await next; assert.equal(app.detail.loading, false);
+  const next = app.checkStationSources(s), c2 = pending.shift(); c2.resolve({ status: 400, json: async () => ({ code: 'INVALID_URL', detail: '可变化的显示文案' }) }); await next; assert.equal(app.detail.loading, false);
   const closing = app.recheckSource(s, 1), d = pending.shift(); app.closeDetail(); d.reject(new Error('secret')); await closing; assert.equal(records.length, 2);
   let copied = ''; sb.navigator.clipboard = { writeText: async x => { copied = x; } }; app.detail.results[0] = { code: 'HTTP', why: 'password' };
   assert.equal(await app.copyDiagnostic(s), true); assert(copied.includes('https://example.com/')); for (const x of ['user', 'pass', 'secret', 'token', 'abc', 'frag', 'password']) assert(!copied.includes(x), x);

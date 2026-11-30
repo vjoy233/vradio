@@ -51,4 +51,11 @@ class StartupSelectionComponentsTest {
     assertNull(lib.resolveRecent(lib.recents.first()))
     // AppVm 的状态文案属于 Android 编排层，不在此 fixture 的验证范围内。
   }
+  @Test fun sharedUrlKeepsTheExactRecentStationAcrossReload() {
+    Store.set("radio.recents", """[{"k":"分类|乙","n":"乙","u":["http://shared/1"]}]""")
+    val lib = Library(Store, dir, "分类,#genre#\n甲,http://shared/1\n乙,http://shared/1", "")
+    lib.reload()
+    assertEquals("分类|乙", lib.recents.first().k)
+    assertEquals("分类|乙", lib.resolveRecent(lib.recents.first())!!.key)
+  }
 }

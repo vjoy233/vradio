@@ -2089,7 +2089,7 @@ const App = {
         if (!valid()) return;
         const j = await response.json();
         if (!valid()) return;
-        if (response.status === 400 && j && j.detail === '仅允许公网 http(s) 地址') {
+        if (response.status === 400 && j && j.code === 'INVALID_URL') {
           for (const i of batch) if (valid()) this.detail.results[i] = { url: norm(urls[i]) || urls[i], code: 'INVALID_URL', ok: false };
           continue;
         }
@@ -2119,7 +2119,7 @@ const App = {
       if (!valid()) return;
       const r = j && Array.isArray(j.results) && j.results.find(x => { try { return new URL(url).href === x.url; } catch (_) { return url === x.url; } });
       if (response.ok && r && valid()) { this.detail.results = this.detail.results.slice(); this.detail.results[i] = r; QualityStore.recordDiagnostic(identity, Object.assign({}, r, { url }), 'manual'); }
-      else if (response.status === 400 && j && j.detail === '仅允许公网 http(s) 地址' && valid()) { this.detail.results = this.detail.results.slice(); this.detail.results[i] = { url: (() => { try { return new URL(url).href; } catch (_) { return url; } })(), code: 'INVALID_URL', ok: false }; }
+      else if (response.status === 400 && j && j.code === 'INVALID_URL' && valid()) { this.detail.results = this.detail.results.slice(); this.detail.results[i] = { url: (() => { try { return new URL(url).href; } catch (_) { return url; } })(), code: 'INVALID_URL', ok: false }; }
       else if (valid()) this.detail.error = '诊断无结果';
     } catch (e) { if (valid()) this.detail.error = '诊断请求失败：' + (e && e.message || e); }
     finally { if (valid.session()) { this.detail.loading = false; this.renderDetail(); } }
@@ -3290,7 +3290,13 @@ const App = {
       this.logosEnsure();
       // 开机后台编排（B-10 + R3/R4 拍板）：基线优先——未建基线（含确认过的中断续跑）不跑常规复测（基线是超集）
       if (ok) setTimeout(() => Sync.bootQuiet(), 4000);
-      Promise.resolve(storeReady).then(() => { showFreshnessSetting(); Sync.scheduleFreshness(); });
+      Promise.resolve(storeReady).then(() => {
+        if (Store.readFailed) {
+          $('status').textContent = '服务端存储读取失败：当前使用本浏览器副本，跨浏览器保存不可用。请保留 data/store.json，排查权限、空间或文件格式；请勿清除浏览器数据。';
+          this.toast('服务端存储读取失败，已保留原文件；详情见播放器状态提示');
+        }
+        showFreshnessSetting(); Sync.scheduleFreshness();
+      });
     });
     this.render(); this.showLast(); // file:// 降级模式下也补齐「上次收听」提示
   },

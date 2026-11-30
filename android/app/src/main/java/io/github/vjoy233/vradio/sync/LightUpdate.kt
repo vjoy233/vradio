@@ -33,6 +33,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
   /** check/apply 的失败原因（""=无更新/成功）：契约返回 null 不抛，UI 据此区分「无更新」与「网络失败」。 */
   private var checkedGeneration: Long? = null
   private var checkedBase: String? = null
+  private var radioCommit: Gh.Commit? = null
   var lastFailWhy = ""
     private set
 
@@ -89,7 +90,8 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
         iso(commitIso) <= iso(stamp() ?: base)) {
       lastFailWhy = "数据基线已变化，请重新检查更新"; return null
     }
-    val radio = gh.file(GhRepos.SELF, "radio.txt")
+    val radioRef = radioCommit?.takeIf { it.pinned }
+    val radio = gh.file(GhRepos.SELF, "radio.txt", radioRef?.sha)
     if (radio == null) { lastFailWhy = "radio.txt 下载失败（网络/限流）"; return null }
     val logos = gh.file(GhRepos.SELF, "logos.txt")
     // diff：keyOf 台名集合（分类|台名）
@@ -118,7 +120,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     // 即便删件/stamp 写失败残留旧值，「新 radio + 旧 stamp」的内容哈希也对不上，RadioMeta.bound 仍判
     // 不绑定（发现页「最近新增」保守置空，不猜），且旧 stamp 使下次 check 重走 apply 自愈。
     // 在任何资产变更前持久化重试意图；进程中断或末位 stamp 写失败也能在同一 commit 重试。
-    if (runCatching { HealthScopeWarning.markLocked(filesDir) }.isFailure) {
+    if (addedCheck.isNotEmpty() && runCatching { HealthScopeWarning.markLocked(filesDir) }.isFailure) {
       lastFailWhy = "体检范围提示写入失败，未开始发布主库"; return null
     }
     val pending = File(filesDir, "light-update.pending")
@@ -159,6 +161,9 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
       else CleanupStatus.FAILED
     val stampO = JSONObject().put("commitIso", commitIso).put("meta", metaChanged)
       .put("radioHash", hashText(radio))
+    if (radioRef != null && iso(radioRef.iso) != Instant.EPOCH) stampO
+      .put("freshnessProvenance", "repository-radio-commit").put("freshnessAt", iso(radioRef.iso).toEpochMilli())
+      .put("freshnessVersion", radioRef.sha)
     if (metaChanged) stampO.put("metaHash", hashText(meta!!))
     val stampFile = File(filesDir, "stamp.json")
     val stampBefore = runCatching { if (stampFile.isFile) stampFile.readBytes().toList() else null }
@@ -212,9 +217,11 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
 
   private fun read(f: File): String? = if (f.isFile) try { f.readText() } catch (_: Exception) { null } else null
 
-  private suspend fun latestIso(): String? =
-    listOfNotNull(gh.lastCommitIso(GhRepos.SELF, "radio.txt"), gh.lastCommitIso(GhRepos.SELF, "logos.txt"))
+  private suspend fun latestIso(): String? {
+    radioCommit = gh.lastCommit(GhRepos.SELF, "radio.txt")
+    return listOfNotNull(radioCommit?.iso, gh.lastCommitIso(GhRepos.SELF, "logos.txt"))
       .maxByOrNull { iso(it) }
+  }
 
   /** git %cI 可带 +08:00 偏移、API 26 的 Instant.parse 只认 Z 后缀（Java 8 语义）——先 Instant 再 OffsetDateTime
    *  两道解析；坏/空 stamp 视为 EPOCH（必更新）。 */

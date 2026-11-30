@@ -62,6 +62,7 @@ import io.github.vjoy233.vradio.stats.ListenTracker
 import io.github.vjoy233.vradio.sync.Gh
 import io.github.vjoy233.vradio.sync.LightUpdate
 import io.github.vjoy233.vradio.sync.Freshness
+import io.github.vjoy233.vradio.sync.HealthScopeWarning
 import io.github.vjoy233.vradio.sync.RadioMeta
 import io.github.vjoy233.vradio.sync.SyncEngine
 import io.github.vjoy233.vradio.widget.WidgetCommands
@@ -233,7 +234,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     publish = { healthScopeWarning.value = it },
     publishMessage = { it?.let(::toast) })
   private fun refreshHealthScopeWarning() { viewModelScope.launch { healthScopeUi.refresh() } }
-  fun acknowledgeHealthScopeWarning() { viewModelScope.launch { healthScopeUi.acknowledge() } }
+  fun acknowledgeHealthScopeWarning() { healthScopeWarning.value = false; viewModelScope.launch { healthScopeUi.acknowledge() } }
   val logoRetryPending = MutableStateFlow(false)
   private fun refreshLogoRetry() { logoRetryPending.value = io.github.vjoy233.vradio.sync.SyncBarrier.logoRetryPending(ctx.filesDir) }
   val freshnessPref = MutableStateFlow(Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)))
@@ -248,7 +249,8 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     while (healthBusy.value || syncBusy.value || updateBusy.value || PlayerHolder.ui.value.st == PState.PLAYING || PlayerHolder.ui.value.st == PState.CONNECTING) delay(5000)
     val p = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)); freshnessPref.value = p
     val now = System.currentTimeMillis()
-    val fact = Freshness.fact(ctx.filesDir)
+    val fact = Freshness.fact(ctx.filesDir) ?: if (light.radioText() == null)
+      Freshness.bundled(readAsset("radio-freshness.json"), readAsset("radio.txt").orEmpty()) else null
     val state = Freshness.state(p, fact?.refreshedAt, fact?.provenance, now)
     if (state.prompt) {
       freshnessAge.value = state.age; saveFreshness(p.copy(lastPromptAt = now)); freshnessPrompt.value = true
@@ -1052,9 +1054,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     when (act) {
       is SourceAction.Move -> runCatching { lib.srcMove(s, act.index, act.up) }
       is SourceAction.ToggleDisable -> runCatching { lib.srcDisabledToggle(s, act.index) }
-      SourceAction.RestoreDefault -> {                          // 仅清成功源记忆，不打断当前播放
+      SourceAction.RestoreDefault -> {                          // 当前台立即按默认链重播；人工序/禁用保留
         val had = PlayerHolder.forgetSrcOf(s)
-        setStatus(if (had) "已清除成功源记忆（人工顺序与禁用保留）" else "本无成功源记忆")
+        if (PlayerHolder.ui.value.station?.u?.firstOrNull() == s.u.firstOrNull()) {
+          startPlay(s); setStatus("已恢复默认播放源（人工顺序与禁用保留）")
+        } else setStatus(if (had) "已清除成功源记忆（人工顺序与禁用保留）" else "本无成功源记忆")
       }
       SourceAction.ResetOrder -> {                              // 撤销人工源排序（恢复同步原始顺序；禁用/追加源保留）
         runCatching { lib.srcOrderReset(s) }
@@ -1143,9 +1147,10 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     return c
   }
 
-  private suspend fun persistHealth() {                                  // 落盘走 IO、内存态套用回主线程（调用方上下文不定，此处自归位）
-    withContext(Dispatchers.IO) { runCatching { lib.saveHealth() } }
+  private suspend fun persistHealth(): Boolean {                         // 返回真实落盘结果，失败不得清体检提示
+    val saved = withContext(Dispatchers.IO) { runCatching { lib.saveHealth() }.getOrDefault(false) }
     withContext(Dispatchers.Main) { runCatching { lib.applyHealthToStations() }; stamp.value++ }
+    return saved
   }
 
   @androidx.annotation.MainThread
@@ -1231,7 +1236,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     }
   }
 
-  private fun incCheck(names: List<String>) {                             // 同步后增量体检（D4）：diff 新增国内台
+  private fun incCheck(names: List<String>, warning: HealthScopeWarning.Snapshot) { // 带发布方观察到的同代提示，避免迟到任务清新告警
     viewModelScope.launch(Dispatchers.IO) {
       val owner = healthOwnership.tryBackground() ?: return@launch
       try {
@@ -1245,7 +1250,10 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         if (manualRun.value) return@launch
         if (res.size >= 5 && res.all { it.second == Probe.NET }) return@launch
         val c = withContext(Dispatchers.Main) { healthOwnership.applyBackground(owner) { applyMarks(res) } } ?: return@launch
-        persistHealth()
+        val saved = persistHealth()
+        if (saved && set.all { n -> list.any { it.n == n } } && res.size == list.size && res.none { it.second == Probe.NET }) {
+          HealthScopeWarning.completed(ctx.filesDir, warning); refreshHealthScopeWarning()
+        }
         toast("新增 ${list.size} 台体检完成，${c[1] + c[2]} 台无效已隐藏")
       } catch (e: kotlinx.coroutines.CancellationException) { throw e }
       catch (_: Exception) { } finally { healthOwnership.release(owner) }
@@ -1298,7 +1306,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         updateMsg.value = lightUpdateMessage(res, metaBound)
         toast(updateMsg.value)
         pointGone(before)                                                 // 收藏台消失点名（removed ∩ 收藏）
-        if (res.addedCheck.isNotEmpty()) { delay(800); incCheck(res.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4 增量体检（审计 P2）：D7 是主更新通道且安卓无首启基线——缺此调用 D7 新增国内台永远零体检（Web 唯一同步路径必跑 incHealth）
+        if (res.addedCheck.isNotEmpty()) { delay(800); incCheck(res.addedCheck.take(C.ADDED_CHECK_CAP), HealthScopeWarning.snapshot(ctx.filesDir)) } // D4
       } catch (e: Exception) { updateMsg.value = "检查更新失败：${e.message ?: "网络错误"}" }
       finally { refreshHealthScopeWarning(); updateBusy.value = false }
     }
@@ -1354,7 +1362,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
           (if (d.euKept != null) "欧美已更新" else "欧美未更新，保留旧数据")
         toast(syncMsg.value)
         pointGone(before)
-        if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4
+        if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP), HealthScopeWarning.snapshot(ctx.filesDir)) } // D4
       } catch (e: Exception) {
         syncMsg.value = syncFailureMessage(e, io.github.vjoy233.vradio.sync.SyncBarrier.state(ctx.filesDir))
         toast(syncMsg.value)

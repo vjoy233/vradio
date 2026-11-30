@@ -27,6 +27,7 @@ internal object HealthScopeWarning {
   }
   fun markLocked(dir: File) { markerGeneration++; writeTextAtomic(marker(dir), UUID.randomUUID().toString()) }
   suspend fun snapshot(dir: File): Snapshot = SyncBarrier.mutex.withLock { snapshotLocked(dir) }
+  suspend fun completed(dir: File, seen: Snapshot) { acknowledge(dir, seen) }
   /** 只清用户实际看到的同一代提示；不得清理同步屏障或后来产生的提示。 */
   suspend fun acknowledge(
     dir: File,

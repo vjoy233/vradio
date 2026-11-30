@@ -107,7 +107,7 @@ class Library(
   fun saveRecents() { store.set(C.K_RECENTS, JSONArray().apply { for (r in recents) put(JSONObject().put("k", r.k).put("n", r.n).put("u", JSONArray(r.u))) }.toString()) }
 
   /* —— 健康标记承载（分档生命周期函数在 check 层 Health 对象，这里只管持久化与挂标）—— */
-  fun saveHealth() { // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
+  fun saveHealth(): Boolean { // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
     val ks = healthMarks.keys.sortedBy { healthMarks[it]?.t ?: 0L }
     var n1 = 0; var n2 = 0
     for (k in ks) {
@@ -117,7 +117,7 @@ class Library(
     }
     val o = JSONObject()
     for ((k, e) in healthMarks) o.put(k, JSONObject().put("u", JSONArray(e.u)).put("t", e.t).put("t0", e.t0).put("n", e.n).put("perm", e.perm))
-    store.set(C.K_HEALTH, o.toString())
+    return store.setChecked(C.K_HEALTH, o.toString())
   }
   fun applyHealthToStations() { // 先清后挂（G P1-1）：体检复活只删 marks，行内 health 残留 "dead" 会把台继续隐藏到
     // 下次 reload——app.js patchHealth 复活即回归列表；先清后挂对 boot（本就全 null）无害
@@ -156,7 +156,8 @@ class Library(
   fun resolve(key: String): Station? = stations.firstOrNull { it.key == key }
   fun resolveByUrl(u0: String): Station? = stations.firstOrNull { u0 in it.u }
   fun resolveRecent(r: RecentEntry): Station? = if (r.u.isNotEmpty()) {
-    r.u.asSequence().mapNotNull { u -> resolveByUrl(u) }.firstOrNull()
+    resolve(r.k)?.takeIf { s -> r.u.any { it in s.u } }
+      ?: r.u.asSequence().mapNotNull { u -> resolveByUrl(u) }.firstOrNull()
   } else resolve(r.k)
 
   /** N2 m3u 泛导入分流（纯决策不变异，AIbot P1-1 语义修复）：库内可解析台（键优先、任一源 URL 兜底，

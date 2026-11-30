@@ -718,19 +718,36 @@ class LightUpdateTest {
     val raw = object : RawHttp { override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null }
     val engine = SyncEngine(Gh(FakeHttp(emptyMap()), 0), CheckStream(raw), dir)
     injectRenameFail("health-scope-warning.pending")
-    assertTrue(runCatching { engine.run(large) }.isFailure); assertEquals(large, radio.readText()); assertFalse(SyncBarrier.active(dir))
+    assertTrue(engine.run(large).ok); assertEquals(large, radio.readText()); assertFalse(SyncBarrier.active(dir))
+    assertNull(HealthScopeWarning.snapshot(dir).token) // 无新增台不创建告警，标记写故障也不应阻断
     AtomicWriteTestHook.rename = null
     SyncBarrier.begin(dir); val old = HealthScopeWarning.snapshot(dir); assertTrue(old.legacyBarrier)
     assertTrue(HealthScopeWarning.acknowledge(dir, old).legacyBarrier); assertTrue(SyncBarrier.active(dir))
-    assertTrue(engine.run(large).ok); assertNotNull(HealthScopeWarning.snapshot(dir).token); assertFalse(SyncBarrier.active(dir))
+    assertTrue(engine.run(large).ok); assertNull(HealthScopeWarning.snapshot(dir).token); assertFalse(SyncBarrier.active(dir))
   }
 
   @Test fun 旧确认不能删除新发布告警() = runBlocking {
     val dir = tmp.newFolder(); val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     assertNotNull(lu.applyForTest(radioV1)); val old = HealthScopeWarning.snapshot(dir)
     assertNotNull(lu.applyForTest(radioV2)); val newer = HealthScopeWarning.snapshot(dir)
-    assertTrue(old.token != newer.token)
-    assertEquals(newer, HealthScopeWarning.acknowledge(dir, old))
+    assertEquals(old, newer) // 无新增的更新保留既有未完成提示
+    HealthScopeWarning.markLocked(dir)
+    val next = HealthScopeWarning.snapshot(dir)
+    HealthScopeWarning.completed(dir, old)
+    assertEquals(next, HealthScopeWarning.snapshot(dir))
+    HealthScopeWarning.completed(dir, next); assertNull(HealthScopeWarning.snapshot(dir).token)
+  }
+
+  @Test fun 轻更新新鲜度绑定radio提交而非较新的台标提交() = runBlocking {
+    val dir = tmp.newFolder(); val sha = "a".repeat(40)
+    val map = fullMap(radioAt = "2026-10-01T00:00:00Z", logosAt = "2026-11-01T00:00:00Z") + mapOf(
+      "https://api.github.com/repos/vjoy233/vradio/commits?path=radio.txt&per_page=1" to commits("2026-10-01T00:00:00Z").replace("\"x\"", "\"$sha\""),
+      "https://api.github.com/repos/vjoy233/vradio/contents/radio.txt?ref=$sha" to radioV2)
+    assertNotNull(LightUpdate(Gh(FakeHttp(map), 0), dir).applyForTest(radioV1))
+    val fact = io.github.vjoy233.vradio.sync.Freshness.fact(dir)!!
+    assertEquals(sha, fact.version)
+    assertEquals(java.time.Instant.parse("2026-10-01T00:00:00Z").toEpochMilli(), fact.refreshedAt)
+    assertEquals("repository-radio-commit", fact.provenance)
   }
 
   @Test fun 同步异常只在屏障存在时提示重启恢复() {

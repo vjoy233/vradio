@@ -2,6 +2,10 @@ package io.github.vjoy233.vradio.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
@@ -56,17 +60,13 @@ fun AppRoot() {
     val ui by PlayerHolder.ui.collectAsState()
     val gate by vm.netGate.collectAsState()
     val scopeWarning by vm.healthScopeWarning.collectAsState()
-    gate?.takeUnless { scopeWarning }?.let { (act, msg) ->
+    gate?.let { (act, msg) ->
       ConfirmDialog(when (act) {
         io.github.vjoy233.vradio.network.NetGate.Act.SYNC -> "移动数据同步确认"
         io.github.vjoy233.vradio.network.NetGate.Act.LIGHT_UPDATE -> "移动数据更新确认"
         else -> "移动数据体检确认"
       }, msg, onOk = vm::proceedGate, onDismiss = vm::cancelGate)
     }
-    if (scopeWarning) AlertDialog(onDismissRequest = {},
-      title = { Text("电台体检范围可能不完整") },
-      text = { Text("同步后的新增电台可能未全部体检；若同步曾中断，范围未知。建议手动进行全量体检。确认仅关闭提示，不代表体检已完成。") },
-      confirmButton = { TextButton(onClick = vm::acknowledgeHealthScopeWarning) { Text("知道了") } })
     val freshPrompt by vm.freshnessPrompt.collectAsState()
     val freshAge by vm.freshnessAge.collectAsState()
     if (freshPrompt && !scopeWarning && gate == null) AlertDialog(onDismissRequest = vm::dismissFreshness,
@@ -93,6 +93,12 @@ fun AppRoot() {
         vm.clearFavUndo()                       // 未消费事件排空（Q17 离开收藏页失效）
       }
     }
+    Column(Modifier.fillMaxSize().background(pal.bg)) {
+      if (scopeWarning) Row(Modifier.statusBarsPadding().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("电台体检范围可能不完整。新增台仍待体检；旧同步中断时范围未知，可在设置中全量体检。", Modifier.weight(1f), color = pal.dim)
+        TextButton(onClick = vm::acknowledgeHealthScopeWarning) { Text("知道了") }
+      }
+    Box(Modifier.weight(1f)) {
     VrScaffold(destination, vm::navigate, miniPlayer = { MiniPlayer(vm, ui) }, snackbarHost = { SnackbarHost(snack) }) { pad ->
       val sec = secondary
       if (sec != null) {
@@ -113,6 +119,7 @@ fun AppRoot() {
         Destination.DISCOVER -> DiscoveryScreen(vm, pad)   // P3 正式目的地（§5.4）：bg/pad/状态栏自理；flag 关时 navigateGuard 使其不可达
       }
     }
+    } }
     // Full player（P2 §5.3）：先于选源/歌史 sheet 挂载——从 full player 开选源时后组合者浮在上层
     if (showPlayer) PlayerSheet(vm, ui)
     if (showSrc) SrcSheet(vm, ui)

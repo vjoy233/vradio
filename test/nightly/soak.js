@@ -11,7 +11,7 @@
 //   [2] 曲讯稳态：title 恒 ∈ fixture 已知集（不串台——跨台样本 /icy2.mp3 中段比对）+ icy-br 码率随头稳定 +
 //       观察窗内旁路连接不堆积（fixture 侧 OPEN['/icy.mp3'] 恒 ≤1 = keep-open 会话复用）
 //   [3] 收尾断言：全程零 5xx；quality/store rev 严格递增；**零失败预算**（review#41 任务 3：服务端写盘失败协议是
-//       HTTP 200 {ok:false}，「零 5xx」发现不了持续丢写——无故障稳态 soak 本义即零失败：qualityFail/storeFail 必须
+//       HTTP 500 {ok:false}，「零 5xx」发现不了持续丢写——无故障稳态 soak 本义即零失败：qualityFail/storeFail 必须
 //       为 0、成功批数与发出批数一比一、结束前 GET /api/store 与 /api/quality 对账最终持久值（GET rev = 末次成功
 //       写 rev、store 快照键回读一致），不做失败预算/重试收敛）；+10s 直流探活连接归零（probe 短连自收）；
 //       icy 旁路会话空闲回收 ≤45s 归零（NP_IDLE=30s 全局回收器兜底，停轮询后连接不泄漏）；
@@ -174,7 +174,7 @@ const readRss = pid => { // Linux CI：/proc/<pid>/status VmRSS（kB）；Window
       assert.ok(sRevs.every((v, i) => i === 0 || v > sRevs[i - 1]), '序列：' + sRevs.join(','));
     });
     await ok('零失败预算：quality 写失败 ' + counters.qualityFail + ' 批 / store 写失败 ' + counters.storeFail +
-      ' 批（无故障稳态 soak 本义——写盘失败协议是 200 {ok:false}，「零 5xx」发现不了持续丢写，review#41 任务 3）', () => {
+      ' 批（无故障稳态 soak 本义——写盘失败协议是 500 {ok:false}，「零 5xx」发现不了持续丢写，review#41 任务 3）', () => {
       assert.strictEqual(counters.qualityFail, 0, 'quality 写失败批数 ' + counters.qualityFail);
       assert.strictEqual(counters.storeFail, 0, 'store 写失败批数 ' + counters.storeFail);
     });

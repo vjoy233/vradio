@@ -18,8 +18,16 @@ object Freshness {
     val provenance = stamp.optString("freshnessProvenance")
     val at = stamp.optLong("freshnessAt", 0)
     val radio = java.io.File(dir, "radio.txt").readText()
-    if (provenance != "device-full-sync" || at <= 0 || stamp.optString("radioHash") != hashText(radio)) null
-    else Fact(stamp.optString("commitIso"), at, provenance)
+    if (provenance !in setOf("device-full-sync", "repository-radio-commit") || at <= 0 || stamp.optString("radioHash") != hashText(radio)) null
+    else Fact(stamp.optString("freshnessVersion", stamp.optString("commitIso")), at, provenance)
+  }.getOrNull()
+  /** 只对仍在使用的包内 radio 核验；本机打包时间不能充当上游刷新。 */
+  fun bundled(raw: String?, radio: String): Fact? = runCatching {
+    val o = JSONObject(raw ?: return null)
+    val at = o.getLong("freshnessAt"); val version = o.getString("freshnessVersion")
+    if (o.optString("freshnessProvenance") != "bundled-radio-commit" || at <= 0 ||
+      !version.matches(Regex("[0-9a-f]{40}")) || o.optString("radioHash") != hashText(radio)) null
+    else Fact(version, at, "bundled-radio-commit")
   }.getOrNull()
   fun parse(raw: String?): Pref {
     val o = if (raw == null || raw.length > 1024) null else runCatching { JSONObject(raw) }.getOrNull()

@@ -601,7 +601,7 @@ http.createServer((req, res) => {
     if (urls.length > 4) return json(400, { ok: false, detail: '最多 4 个源' }); // 放大面封顶（P2-9）
     if (urls.some(u => String(u).length > MAX_URL_LEN)) return json(400, { ok: false, detail: '流地址超过 512 字符上限' });
     const targets = [...new Set(urls.map(TEST_HOOK ? TEST_HOOK.safe : safeTarget).filter(Boolean))];
-    if (!targets.length) return json(400, { ok: false, detail: '仅允许公网 http(s) 地址' });
+    if (!targets.length) return json(400, { ok: false, code: 'INVALID_URL', detail: '仅允许公网 http(s) 地址' });
     // 探活窗口可调（AIbot P1-1）：批量体检不传 → checkStream 默认 4.5s（ETA 按最坏校准，不能放慢）；
     // 追加备选源传 t=12000 —— 蜻蜓系救援源建流 5-10s 属正常，与 /api/mystation 同口径。钳到 [1s, 30s] 防滥用
     const tms = Math.min(Math.max(parseInt(sp.searchParams.get('t'), 10) || 0, 0), 30000);

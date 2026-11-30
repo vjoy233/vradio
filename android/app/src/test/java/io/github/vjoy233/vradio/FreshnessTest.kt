@@ -30,4 +30,12 @@ class FreshnessTest {
     assertEquals(123L, Freshness.fact(dir)!!.refreshedAt)
     radio.writeText("changed"); assertNull(Freshness.fact(dir))
   }
+  @Test fun bundledFactRequiresMatchingContentAndCommit() {
+    val radio = "hello"
+    val o = JSONObject().put("radioHash", io.github.vjoy233.vradio.sync.hashText(radio))
+      .put("freshnessProvenance", "bundled-radio-commit").put("freshnessVersion", "a".repeat(40)).put("freshnessAt", 123L)
+    assertEquals(123L, Freshness.bundled(o.toString(), radio)!!.refreshedAt)
+    assertNull(Freshness.bundled(o.toString(), "changed"))
+    o.put("freshnessProvenance", "build-clock"); assertNull(Freshness.bundled(o.toString(), radio))
+  }
 }

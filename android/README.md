@@ -63,7 +63,7 @@
 app/src/main/java/io/github/vjoy233/vradio/
   consts/  全部常数集中（每条注 Web 侧出处，防双端漂移）
   model/   Station/Cfg/HealthEntry… 与 Web JSON 持久格式一一对应
-  data/    RadioTxt 解析 / Store（13 键 filesDir JSON，tmp+rename）/ MyRadio / Cfg / Library（装配管线+持久态）/ Backup（导入导出五件套）/ Logos（台标三级来源）/ Starter（精选层）
+  data/    RadioTxt 解析 / Store（14 键 filesDir JSON，tmp+rename）/ MyRadio / Cfg / Library（装配管线+持久态）/ Backup（导入导出五件套）/ Logos（台标三级来源）/ Starter（精选层）
   player/  PlayerHolder（ExoPlayer 封装+决策链+断流自愈+ICY）/ PlaybackService（MediaSessionService）
   ui/      Compose：列表双视图/搜索/分类/收藏/最近/播放条/选源浮层/歌史/设置/添加电台
   check/   CheckStream（字节验收四常数钉死）/ Health（死台分档生命周期）

@@ -51,6 +51,9 @@ import io.github.vjoy233.vradio.model.PlayerUiState
 import io.github.vjoy233.vradio.model.Station
 import io.github.vjoy233.vradio.player.PlayerHolder
 import io.github.vjoy233.vradio.data.QualityStore
+import io.github.vjoy233.vradio.data.QualityExplanation
+import io.github.vjoy233.vradio.data.qExplain
+import io.github.vjoy233.vradio.data.diagnosticAction
 import io.github.vjoy233.vradio.ui.theme.LocalVrPalette
 import kotlin.math.roundToInt
 
@@ -128,16 +131,43 @@ sealed class SourceAction {
 }
 
 /** 诊断 code 徽标文案（code 是程序分支唯一依据；文案仅展示） */
-private fun codeBadge(r: DiagnosticResult): Pair<String, Int> = when (r.code) {
-  "OK" -> "✓ 可用" to 1
+fun codeBadge(code: String, httpStatus: Int): Pair<String, Int> = when (code) {
+  "OK" -> if (httpStatus == 401 || httpStatus == 403) "字节检测通过" to 0 else "✓ 可用" to 1
   "NETWORK" -> "网络失败" to 2
   "HTML" -> "HTML 错误页" to 2
-  "HTTP" -> "HTTP ${r.httpStatus}" to 2
+  "HTTP" -> "HTTP $httpStatus" to 2
   "EMPTY_PLAYLIST" -> "清单无分片" to 2
   "NO_SEGMENT" -> "无可用分片" to 2
   "SHORT_BODY" -> "字节不足" to 2
   "REDIRECT_REJECTED" -> "重定向被拒" to 2
-  else -> "地址不合法" to 2
+  "INVALID_URL" -> "地址不合法" to 2
+  else -> "未知结果" to 2
+}
+
+/** 机器值只映射固定文案，不根据 why 猜测原因或执行动作。 */
+fun qualityReasonText(reason: String): String = when (reason) {
+  "stable" -> "近期观察显示稳定"
+  "variable" -> "近期观察有波动"
+  "unstable" -> "近期观察不稳定"
+  "no_samples" -> "暂无样本"
+  "missing_observation" -> "缺少观察时间"
+  "future_observation" -> "观察时间异常"
+  "stale" -> "观察已过期"
+  "insufficient_samples" -> "样本不足"
+  else -> "质量未知"
+}
+
+fun diagnosticSuggestion(code: String, httpStatus: Int): String =
+  if (httpStatus == 401 || httpStatus == 403) "需要配置或服务拒绝，请检查服务权限"
+  else suggestionText(diagnosticAction(code, httpStatus))
+
+fun suggestionText(explanation: QualityExplanation): String = when (explanation.action) {
+  "none" -> "无需操作"
+  "retest" -> "建议重新检测"
+  "retry" -> "建议稍后重试"
+  "check_source" -> "建议检查源地址"
+  "configure" -> "需要配置或服务拒绝，请检查服务权限"
+  else -> "建议重新检测"
 }
 
 /** 源详情行可见动作（B1 review P1）：禁用行不渲染「播放/重播」——onPlay(i) 会落到其它启用源，
@@ -204,21 +234,26 @@ fun SourceDetailSheet(
         Text("该台所有源都已手动禁用，请先启用一个源", fontSize = 13.sp, color = pal.warn,
           modifier = Modifier.padding(vertical = 4.dp))
       // B2 稳定性徽标行（QualityStore 聚合；质量只做展示，永不替代死台隐藏判定——契约硬点）
+      val explanation = qExplain(quality, System.currentTimeMillis())
+      Text("质量解释：${qualityReasonText(explanation.reason)} · ${suggestionText(explanation)}",
+        fontSize = 12.sp, color = pal.dim, modifier = Modifier.padding(vertical = 2.dp))
       if (quality != null) {
-        val (badge, kind) = when (quality.stability) {
+        val (badge, kind) = when (explanation.level) {
           "good" -> "● 稳定" to 1
           "fair" -> "● 一般" to 0
           "poor" -> "● 不稳定" to 2
-          else -> "○ 样本不足" to 0
+          else -> "○ 质量未知" to 0
         }
         val rate = if (quality.samples > 0) (quality.rate() * 100).roundToInt() else 0
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
           modifier = Modifier.padding(vertical = 2.dp)) {
           VrBadge(badge, kind)
           Text(
-            "成功率 $rate% · 平均延迟 ${quality.avgLatencyMs}ms · 断流 ${quality.disconnects} 次 · 样本 ${quality.samples}",
+            "累计成功率 $rate% · 平均延迟 ${quality.avgLatencyMs}ms · 断流 ${quality.disconnects} 次 · 样本 ${quality.samples}",
             fontSize = 11.sp, color = pal.dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        Text("累计统计；以最近观察时间近似判断是否过期，并非近 30 天滚动统计。",
+          fontSize = 11.sp, color = pal.dim)
       }
       // 逐源列表（顺序 = 人工有效序 mo，含禁用位；序号显示 u 空间原序号+1）
       val order = station.mo ?: station.u.indices.toList()
@@ -238,7 +273,7 @@ fun SourceDetailSheet(
               fontSize = 12.sp, color = if (cur) pal.acc else pal.tx.copy(alpha = if (off) .4f else .85f))
             station.lbl[u]?.let { VrBadge(it) }
             if (cur) VrBadge("正在用", 1)
-            if (off) VrBadge("已禁用", 2) else if (diag != null) { val (t, k) = codeBadge(diag); VrBadge(t, k) }
+            if (off) VrBadge("已禁用", 2) else if (diag != null) { val (t, k) = codeBadge(diag.code, diag.httpStatus); VrBadge(t, k) }
           }
           // 结果行：why + 延迟/字节/模式（HLS 分片验收 or 直流字节验收）；禁用源 = 硬文案 + 取消禁用入口
           if (off) {
@@ -251,8 +286,10 @@ fun SourceDetailSheet(
               fontSize = 11.sp, color = pal.dim, maxLines = 2, overflow = TextOverflow.Ellipsis,
               modifier = Modifier.padding(start = 24.dp),
             )
+            Text("建议：${diagnosticSuggestion(diag.code, diag.httpStatus)}",
+              fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
           } else {
-            Text("未诊断（点下方「诊断全部源」）", fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
+            Text("未诊断（点下方「重测全部启用源」）", fontSize = 11.sp, color = pal.dim, modifier = Modifier.padding(start = 24.dp))
           }
           // 动作行（§5.7 c 动作密度）：主操作位只渲染「播放/重播」，复制/禁用·取消禁用/上下移收进行末
           // 「更多」菜单；可见性仍由 sourceRowActs 纯函数拼装（JVM 直测件 CfgSourceLifecycleTest 不动），
@@ -279,7 +316,7 @@ fun SourceDetailSheet(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         if (checking) CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 2.dp, color = pal.acc)
-        Text(if (checking) "诊断中…（最长约 5 秒/源）" else "诊断全部源（${station.effOrder().size} 条启用）",
+        Text(if (checking) "诊断中…（最长约 5 秒/源）" else "重测全部启用源（${station.effOrder().size} 条）",
           fontSize = 13.sp, color = pal.acc, fontWeight = FontWeight.Medium)
       }
       // 恢复默认两动作（B1 拆分，彼此独立）
@@ -287,7 +324,7 @@ fun SourceDetailSheet(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.RestoreDefault) }
           .padding(vertical = 8.dp, horizontal = 4.dp),
-      ) { Text("↺ 恢复默认播放源（清源记忆，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
+      ) { Text("恢复默认播放源（当前台立即重播，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
       if (station.mo != null) Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.ResetOrder) }

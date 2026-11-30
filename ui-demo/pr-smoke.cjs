@@ -70,21 +70,21 @@ const failShot = (page, name) => { // 失败现场截图（page 可能未创建�
    favicon.ico（浏览器默认请求）。核心脚本/样式/业务 API（/api/* 等）失败必 FAIL。返回句柄 st：
    hangOn/hangSet 控制目标流挂起（受控 connecting），hung/hungUrl 记挂起请求，frozen 冻结防收尾期误记 */
 function wirePage(page, report, mark) {
-  const st = { hangOn: false, hangSet: [], hung: 0, hungUrl: '', frozen: false };
+  const st = { hangOn: false, hangSet: [], hung: 0, hungUrl: '', frozen: false, allowResponse: null, expected409: false };
   const resKey = u => { try { const x = new URL(u); return x.pathname + x.search; } catch (_) { return u; } };
   const resAllow = k => k.indexOf('/proxy?url=') === 0 || /^\/my-radio\.txt(\?|$)/.test(k) || /^\/favicon\.ico(\?|$)/.test(k);
   const seen = new Set();
-  const resFail = (url, why) => { if (st.frozen) return; const k = resKey(url); if (resAllow(k)) return;
+  const resFail = (url, method, why) => { if (st.frozen) return; const k = resKey(url); if (resAllow(k) || (st.expected409 && method === 'POST' && k === '/api/sync' && /→ 409/.test(why))) return;
     const key = k + '|' + why; if (seen.has(key)) return; seen.add(key); report.resourceErrors.push(k + ' ' + why); };
   page.on('pageerror', e => { if (!st.frozen) report.errors.push(mark + 'pageerror:' + e.message); });
   page.on('console', m => { if (m.type() !== 'error' || st.frozen) return;
     const t = m.text() || ''; if (/^Failed to load resource/.test(t)) return; // 资源类文本退役：URL+状态双通道覆盖（P2-4）
     report.errors.push(mark + 'console:' + t); });
-  page.on('response', r => { const s = r.status(); if (!st.frozen && s >= 400 && isLocal(r.url())) resFail(r.url(), '→ ' + s); });
+  page.on('response', r => { const s = r.status(); if (!st.frozen && s >= 400 && isLocal(r.url())) resFail(r.url(), r.request().method(), '→ ' + s); });
   page.on('requestfailed', r => { // 本地失败入资源门；外部失败 = 阻断策略生效仅计数（route.abort 不在此处计数防双计）
     if (st.frozen) return;
     const u = r.url();
-    if (isLocal(u)) return resFail(u, '(' + ((r.failure() && r.failure().errorText) || 'failed') + ')');
+    if (isLocal(u)) return resFail(u, r.method(), '(' + ((r.failure() && r.failure().errorText) || 'failed') + ')');
     report.blockedN++; if (report.blockedS.length < 20) report.blockedS.push(u.slice(0, 90));
   });
   page.route('**/*', route => { // 公网阻断（P2-2）：本地放行、目标流挂起（受控 connecting）、其余 abort
@@ -145,6 +145,48 @@ async function run(chromium) {
     console.log(`自举隔离实例 ${base}（cwd=临时 worktree：data/my-radio 全落临时检出，宿主零接触）`);
     browser = await chromium.launch({ headless: true });
 
+    // 独立上下文走真实 Store/服务端；事实接口只读取，不触发实际联网同步。
+    console.log('[R] 新鲜度提醒与持久化');
+    const rc = await browser.newContext();
+    const rp = await rc.newPage();
+    let syncPosts = 0; rp.on('request', r => { if (r.method() === 'POST' && new URL(r.url()).pathname === '/api/sync') syncPosts++; });
+    // 离线 freshness 门：同步拒绝/409 只验证客户端可观察协议，不触发真实上游；预期 409 豁免资源门。
+    const rSt = wirePage(rp, report, '[R] '); rSt.expected409 = true;
+    await rp.route('**/api/sync', route => route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sync' ? route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ ok: false, code: 'quality-gate', error: '离线质量门拒绝' }) }) : route.continue());
+    await rp.goto(base); await waitBoot(rp);
+    await rp.evaluate(() => Sync.doSync());
+    check('R0 freshness deny/409 真实触发 POST 且显示拒绝、不宣称同步成功', syncPosts === 1 && await rp.evaluate(() => /质量门|离线|失败|拒绝/.test(document.getElementById('status').textContent) && !/同步完成|成功/.test(document.getElementById('status').textContent)));
+    // R0 计数仅用于本断言；后续 R2 验证“稍后”不产生新增 POST。
+    syncPosts = 0; rSt.expected409 = false;
+    const factBefore = await (await rc.request.get(base + 'api/freshness')).json();
+    await rp.waitForFunction(() => !document.getElementById('toast').hidden && document.getElementById('toast').textContent.includes('稍后'));
+    const promptAt = await rp.evaluate(() => JSON.parse(Store.get('radio.syncFreshness')).lastPromptAt);
+    await rp.reload(); await waitBoot(rp);
+    await rp.waitForFunction(() => typeof Sync !== 'undefined' && JSON.parse(Store.get('radio.syncFreshness') || '{}').lastPromptAt > 0);
+    // 此处显式调度只验证冷却，不证明启动路径会重新调度。
+    await rp.evaluate(() => Sync.scheduleFreshness());
+    check('R1 刷新后冷却期不重复提醒', await rp.evaluate(p => document.getElementById('toast').hidden && JSON.parse(Store.get('radio.syncFreshness')).lastPromptAt === p, promptAt));
+    // 仅清除提示冷却，模拟下一次到期；不修改成功事实。
+    await rp.evaluate(() => { const p = JSON.parse(Store.get('radio.syncFreshness')); p.lastPromptAt = 0; Store.set('radio.syncFreshness', JSON.stringify(p)); Sync.scheduleFreshness(); });
+    await rp.getByRole('button', { name: '稍后' }).click();
+    const dismissed = await rp.evaluate(() => JSON.parse(Store.get('radio.syncFreshness')).dismissedUntil);
+    const factAfter = await (await rc.request.get(base + 'api/freshness')).json();
+    check('R2 稍后只记录延期，不发同步也不更改服务端成功事实', dismissed > Date.now() && syncPosts === 0 && JSON.stringify(factBefore) === JSON.stringify(factAfter));
+    await rp.click('#sideManage'); await rp.click('#mTabD'); await rp.selectOption('#freshnessSetting', 'off');
+    await rp.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness')).disabled === true);
+    await rp.evaluate(() => Store.flush());
+    await rp.reload(); await waitBoot(rp);
+    await rp.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness') || '{}').disabled === true);
+    await rp.evaluate(() => Sync.scheduleFreshness());
+    check('R3 关闭提醒跨刷新持久且不再弹出', await rp.evaluate(() => document.getElementById('freshnessSetting').value === 'off' && document.getElementById('toast').hidden));
+    await rc.close();
+    const rc2 = await browser.newContext(); const rp2 = await rc2.newPage(); wirePage(rp2, report, '[R2] ');
+    await rp2.goto(base); await waitBoot(rp2);
+    await rp2.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness') || '{}').disabled === true);
+    await rp2.evaluate(() => Sync.scheduleFreshness());
+    check('R4 关闭状态从服务端恢复到全新浏览器上下文', await rp2.evaluate(() => document.getElementById('freshnessSetting').value === 'off' && document.getElementById('toast').hidden));
+    await rc2.close();
+
     // —— [on] uiRefresh 开态（FEATURES.uiRefresh 默认开，1280×800）——
     console.log('[on] uiRefresh 开态（1280×800）');
     const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1, colorScheme: 'dark' });
@@ -189,6 +231,109 @@ async function run(chromium) {
     await playProbe(page, st1, 'P', () => page.click('#heroPlay'), true, check, note);
     check('P1 点播记最近', await page.evaluate(r0 => App.recents.length === r0 + 1, rec0));
 
+    // —— [D] 发现卡真实点击：沿用 Player、筛选不变；不连接公网 ——
+    console.log('[D] 本地发现播放与筛选');
+    const prior = await page.evaluate(() => { App.state.cat = App.state.stations[0].c; return {cat: App.state.cat, scope: App.state.scope, keyword: App.state.keyword}; });
+    const boundWithoutSubtle = await page.evaluate(async () => {
+      const original = Object.getOwnPropertyDescriptor(window, 'crypto');
+      try { Object.defineProperty(window, 'crypto', { configurable:true, value:undefined }); return !!(await App.loadMeta(App.metaMain)); }
+      finally { if (original) Object.defineProperty(window, 'crypto', original); else delete window.crypto; }
+    });
+    check('D0 无 crypto.subtle 的 HTTP 环境仍验证绑定', boundWithoutSubtle);
+    // 两种关闭路径均不改变主列表筛选；入口在侧栏时关闭后焦点不得落隐藏节点。
+    await page.click('#sideMore'); await page.click('#discBtn');
+    await page.waitForSelector('#discBody .discrow');
+    check('D-focus1 打开后焦点进入关闭按钮', await page.evaluate(() => document.activeElement === document.getElementById('discClose')));
+    await page.click('#discClose');
+    check('D-close1 关闭按钮保留筛选', await page.evaluate(p => document.getElementById('discovery').hidden && App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword, prior));
+    check('D-focus2 侧栏关闭后焦点回到搜索框', await page.evaluate(() => document.activeElement === document.getElementById('q')));
+    await page.click('#sideMore'); await page.click('#discBtn'); await page.waitForSelector('#discBody .discrow');
+    await page.keyboard.press('Escape');
+    check('D-close2 Escape 关闭并保留筛选', await page.evaluate(p => document.getElementById('discovery').hidden && App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword, prior));
+    check('D-focus3 侧栏 Escape 后焦点回到搜索框', await page.evaluate(() => document.activeElement === document.getElementById('q')));
+    // 模拟非侧栏可见入口调用，关闭后必须归还实际入口，而非一律退回搜索框。
+    await page.evaluate(() => { document.getElementById('themeBtn').focus(); App.openDiscovery(); });
+    await page.waitForSelector('#discBody .discrow');
+    await page.click('#discClose');
+    check('D-focus4 可见非侧栏入口获返焦', await page.evaluate(() => document.activeElement === document.getElementById('themeBtn')));
+    await page.click('#sideMore'); await page.click('#discBtn'); await page.waitForSelector('#discBody .discrow');
+    const disc = await page.evaluate(() => {
+      const k = document.querySelector('#discBody .discrow').dataset.k;
+      const s = App.state.stations.find(x => x.c + '|' + x.n === k);
+      window.__discCalls = 0; const original = Player.play;
+      Player.play = function (...args) { window.__discCalls++; return original.apply(this, args); };
+      return {k, u0:s.u[0]};
+    });
+    check('D1 发现展示来源与质量摘要', await page.locator('#discBody .discrow .badge').filter({ hasText: /国内上游|欧美上游|来源未知|个人来源|个人追加/ }).count() > 0 && await page.locator('#discBody .discrow .srcs').filter({ hasText: /暂无可信质量样本|稳定|一般|不稳定/ }).count() > 0);
+    // 构造同台跨组副本，验证原位同步而不是空集合通过。
+    await page.evaluate(() => { const c = document.querySelector('#discBody .disccard'); document.getElementById('discBody').appendChild(c.cloneNode(true)); });
+    const fav = page.locator('#discBody .disccard').first().locator('[data-act="fav"]');
+    const initialFav = await fav.getAttribute('aria-pressed');
+    await fav.focus(); await page.keyboard.press('Space');
+    check('D4 空格收藏不误播、焦点保留且同台各组同步', await page.evaluate(d => {
+      const bs = [...document.querySelectorAll('#discBody [data-act="fav"]')].filter(x => x.dataset.k === d.k);
+      return bs.length >= 2 && window.__discCalls === 0 && !document.getElementById('discovery').hidden && document.activeElement === bs[0] && bs.every(x => x.getAttribute('aria-pressed') === String(App.favKeys().has(d.k)));
+    }, disc) && await fav.getAttribute('aria-pressed') !== initialFav);
+    await page.keyboard.press('Enter');
+    check('D5 回车取消收藏且状态还原', await fav.getAttribute('aria-pressed') === initialFav && await page.evaluate(() => window.__discCalls === 0));
+    // 模拟同步后改名/换分类：旧卡按源 URL 回绑新对象，而非静默失效。
+    await page.evaluate(d => { const s = App.state.stations.find(x => x.u[0] === d.u0); const impostor = {...s, u:['http://different.invalid/']}; s.n += '改名'; s.c += '改类'; App.state.stations.unshift(impostor); }, disc);
+    const detail = page.locator('#discBody .disccard').first().locator('[data-act="detail"]');
+    await detail.focus(); await page.keyboard.press('Enter');
+    check('D6 详情指向所选台且不误播', await page.evaluate(d => !document.getElementById('detail').hidden && App.detailStation().u[0] === d.u0 && window.__discCalls === 0, disc));
+    await page.locator('#dClose').focus(); await page.keyboard.press('Shift+Tab');
+    check('D6b Tab 焦点留在最上层详情', await page.evaluate(() => document.getElementById('detail').contains(document.activeElement)));
+    await page.keyboard.press('Escape');
+    check('D7 关闭详情返回发现并归还焦点', await detail.evaluate(el => document.activeElement === el && !document.getElementById('discovery').hidden && document.getElementById('detail').hidden));
+    await page.locator('#discBody .discrow').first().click();
+    check('D2 卡片仅调用既有播放入口一次且指向选中台', await page.evaluate(d => window.__discCalls === 1 && !!Player.connecting && Player.connecting.u[0] === d.u0, disc));
+    check('D3 返回后筛选不变', await page.evaluate(p => App.state.cat === p.cat && App.state.scope === p.scope && App.state.keyword === p.keyword && document.getElementById('discovery').hidden, prior));
+    await page.evaluate(() => Player.stop());
+
+    // 诊断通过路由 fixture，真实点击详情动作；不请求公网或改生成资产。
+    console.log('[A] 详情诊断动作');
+    let diagRequests = [];
+    await page.route('**/api/check?detail=1*', route => {
+      const urls = new URL(route.request().url()).searchParams.getAll('url'); diagRequests.push(urls);
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, results: urls.map(u => ({ url: new URL(u).href, ok: true, code: 'OK', latencyMs: 12, bytes: 1000, mode: 'direct', checkedAt: Date.now() })) }) });
+    });
+    await page.locator('[data-more]').first().click();
+    await page.waitForFunction(() => !App.detail.loading && App.detail.results.some(Boolean));
+    check('A1 打开详情自动诊断并显示结果', diagRequests.length > 0 && await page.locator('#detailBody .dsrc .okb').count() > 0);
+    const beforeSingle = diagRequests.length;
+    await page.locator('#detailBody [data-act="dRecheck"]').first().click();
+    await page.waitForFunction(() => !App.detail.loading);
+    check('A2 单源诊断动作只请求一源', diagRequests.length === beforeSingle + 1 && diagRequests[beforeSingle].length === 1);
+    const beforeAll = diagRequests.length;
+    await page.locator('#detailBody [data-act="dAll"]').first().click();
+    await page.waitForFunction(() => !App.detail.loading);
+    check('A3 全部诊断动作重新请求启用源', diagRequests.length > beforeAll);
+    await page.evaluate(() => { window.__copied = ''; App.copyText = async text => { window.__copied = text; return true; }; window.__sourceBeforePrivacy = App.detailStation().u[0]; App.detailStation().u[0] = 'https://privacy-user:privacy-pass@example.test/private-path?token=privacy-token#privacy-fragment'; });
+    await page.locator('#detailBody [data-act="dCopyDiagnostic"]').click();
+    check('A4 点击复制诊断摘要隐藏路径、凭据、参数与片段', await page.evaluate(() => window.__copied.includes('https://example.test/（路径已隐藏）') && !['privacy-user', 'privacy-pass', 'private-path', 'privacy-token', 'privacy-fragment'].some(x => window.__copied.includes(x))));
+    await page.evaluate(() => { App.detailStation().u[0] = window.__sourceBeforePrivacy; });
+    await page.click('#dClose');
+    const multi = await page.evaluate(() => { const s = App.state.stations.find(x => !x.hidden && x.u.length > 1 && !(x.dis || []).includes(1)); return { key: s.c + '|' + s.n, name: s.n, identity: s.u[0], source: s.u[1] }; });
+    await page.fill('#q', multi.name);
+    // 搜索 120ms 防抖后重建列表；等待真实筛选完成并以身份键定位，不能缓存旧列表序号。
+    await page.waitForFunction(m => App.state.keyword === m.name && [...document.querySelectorAll('[data-more]')].some(b => b.dataset.more === m.key), multi);
+    const match = page.locator('[data-more]').filter({ has: page.locator('svg') }).and(page.locator(`[data-more=${JSON.stringify(multi.key)}]`));
+    assert.strictEqual(await match.count(), 1, '多源电台详情入口唯一'); await match.click();
+    await page.waitForFunction(m => !App.detail.loading && App.detail.results.some(Boolean) && App.detailStation()?.u[0] === m.identity, multi);
+    await page.evaluate(m => {
+      Player.srcMem[m.identity] = { i: 1, t: Date.now() }; Store.set('radio.srcmem2', JSON.stringify(Player.srcMem));
+      const s = App.detailStation(); QualityStore.stations[m.identity] = { sources: { [m.source]: { lastOkAt: Date.now() } } };
+      window.__playCalls = []; const orig = Player.play; Player.play = function (station, index) { window.__playCalls.push({ identity: station.u[0], index }); return orig.apply(this, arguments); };
+      App.renderDetail();
+    }, multi);
+    await page.locator('#detailBody [data-act="dPlay"][data-i="1"]').click();
+    check('A5 换源按钮调用真实播放链并指定第二源', await page.evaluate(m => window.__playCalls.some(x => x.identity === m.identity && x.index === 1) && Player.station.u[0] === m.identity && Player.curSi === 1, multi));
+    await page.locator('#detailBody [data-act="dResetMem"]').click();
+    check('A6 恢复默认清除源记忆并持久化', await page.evaluate(m => !Player.srcMem[m.identity] && !JSON.parse(Store.get('radio.srcmem2') || '{}')[m.identity], multi));
+    await page.locator('#detailBody [data-act="dSuccessful"]').click();
+    check('A7 播放有成功记录的源指定正确源', await page.evaluate(m => window.__playCalls.length >= 2 && window.__playCalls[window.__playCalls.length - 1].identity === m.identity && window.__playCalls[window.__playCalls.length - 1].index === 1 && Player.curSi === 1, multi));
+    await page.evaluate(() => Player.stop()); await page.click('#dClose'); await page.fill('#q', '');
+
     // —— [M] 维护离开三选（dirty → 保存/放弃/继续）——
     console.log('[M] 维护离开三选');
     await page.click('#sideManage');
@@ -215,6 +360,16 @@ async function run(chromium) {
 
     // —— [H] 性能哨兵（正式页全库 render 中位 <100ms；空闲窗口探测同 p6 口径：FAIL 隔 45s 重试至多 2 轮取最小）——
     console.log('[H] render 性能哨兵');
+    // 发现/诊断用例会留下分类及搜索；全库总数不能证明实际渲染了全库。
+    const coverage = await page.evaluate(() => {
+      App.state.scope = 'all'; App.state.cat = '全部'; App.state.keyword = '';
+      document.getElementById('q').value = ''; App.render();
+      const expected = new Set(App.state.stations.filter(s => !s.hidden && !App.cfg.hideC[s.c] &&
+        (App.state.showDead || s.health !== 'dead')).map(s => s.c + '|' + s.n)).size;
+      return { expected, visible: App.visible().length, rendered: document.querySelectorAll('#list > [role="listitem"]').length };
+    });
+    report.perf.coverage = coverage;
+    check(`H0 无筛选全库渲染 ${coverage.rendered}/${coverage.expected} 台`, coverage.expected > 50 && coverage.visible === coverage.expected && coverage.rendered === coverage.expected);
     const renderProbe = () => page.evaluate(() => { const t = []; for (let i = 0; i < 5; i++) { const t0 = performance.now(); App.render(); t.push(performance.now() - t0); } t.sort((a, b) => a - b); return { median: Math.round(t[2] * 10) / 10, stations: App.state.stations.length }; });
     const rounds = [];
     for (let i = 0; i < 3; i++) {

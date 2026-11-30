@@ -9,8 +9,8 @@
    {cf, sources:{源URL:{okCount,failCount,lastOkAt,lastFailAt,lastPlaybackAt,latSum,latN,disconnects,
    modes[],lastDiag,lastPlayFail}}}——仅聚合值 + 最近一次诊断 + 最近一次播放失败，不留完整历史。
    ⚠ 与 Android 侧冻结的四个口径（android/CONTRACTS.md B2 节留档，实现逐条对齐）：
-   ① 30 天窗近似：存储无逐样本时间戳，「近 30 天成功率/样本数」= lastObservedAt 新鲜度门控
-     （超 30 天无观察 → unknown）+ 全量计数器近似；
+   ① 累计计数 + 最近观察过期近似：存储无逐样本时间戳，成功率/样本数使用全量累计计数器；lastObservedAt 仅作新鲜度门控
+     （lastObservedAt > 0 且距当前 ≥30 天 → unknown；为 0 时不触发该门），不代表滚动 30 天窗口；
    ② 连续失败 = 台级 cf 计数器（任一源 ok 清零、fail +1，非逐源），cf≥3 一票否决进 poor；
    ③ metadata(icy|none|mixed) 由观测 modes 派生（op 事件无 icy 字段）：纯 direct → icy、纯 hls → none、
      混合 → mixed（proxy 并入非 icy 侧）；
@@ -152,6 +152,34 @@ function qSummary(stations, identityUrl, sources, now) {
   };
 }
 
+/* 无状态展示投影：只使用累计摘要与明确传入的时间，不改变 sidecar 或 health。 */
+function qExplain(summary, now) {
+  const unknown = reason => ({ level: 'unknown', action: 'retest', reason });
+  if (!summary || !Number.isFinite(summary.okCount) || !Number.isFinite(summary.failCount) ||
+      summary.okCount < 0 || summary.failCount < 0 || summary.okCount + summary.failCount === 0) return unknown('no_samples');
+  if (!Number.isFinite(summary.lastObservedAt) || summary.lastObservedAt <= 0 || !Number.isFinite(now)) return unknown('missing_observation');
+  if (summary.lastObservedAt > now) return unknown('future_observation');
+  if (now - summary.lastObservedAt >= QCAPS.windowMs) return unknown('stale');
+  if (summary.okCount + summary.failCount < QCAPS.minSamples) return unknown('insufficient_samples');
+  if (summary.stability === 'good') return { level: 'good', action: 'none', reason: 'stable' };
+  if (summary.stability === 'fair') return { level: 'fair', action: 'retest', reason: 'variable' };
+  if (summary.stability === 'poor') return { level: 'poor', action: 'retest', reason: 'unstable' };
+  return unknown('unknown_stability');
+}
+function diagnosticAction(code, httpStatus) {
+  // 字节门可能在 401/403 下仍判 OK；保留真实 code，同时优先提示检查服务配置。
+  if (httpStatus === 401 || httpStatus === 403) return { level: 'unknown', action: 'configure', reason: 'service_refused' };
+  if (code === 'OK') return { level: 'good', action: 'none', reason: 'ok' };
+  const map = {
+    NETWORK: ['retry', 'network'], HTML: ['check_source', 'html'], HTTP: ['retry', 'http'],
+    EMPTY_PLAYLIST: ['check_source', 'empty_playlist'], NO_SEGMENT: ['retry', 'no_segment'],
+    SHORT_BODY: ['check_source', 'short_body'], REDIRECT_REJECTED: ['check_source', 'redirect_rejected'],
+    INVALID_URL: ['check_source', 'invalid_url']
+  };
+  const v = Object.prototype.hasOwnProperty.call(map, code) ? map[code] : null;
+  return v ? { level: 'unknown', action: v[0], reason: v[1] } : { level: 'unknown', action: 'retest', reason: 'unknown_code' };
+}
+
 /* ---------- 客户端单例（HTTP op 合流 / localStorage 降级） ---------- */
 const QualityStore = {
   mode: 'local',        // 'server'（HTTP 主源）| 'local'（file:// 或后端不可用降级）
@@ -267,4 +295,4 @@ const QualityStore = {
   },
 };
 if (typeof window !== 'undefined') window.QualityStore = QualityStore;
-if (typeof module !== 'undefined') module.exports = { QualityStore, QCAPS, qNormMode, qApplyOp, qTrim, qSummary, qStability };
+if (typeof module !== 'undefined') module.exports = { QualityStore, QCAPS, qNormMode, qApplyOp, qTrim, qSummary, qStability, qExplain, diagnosticAction };

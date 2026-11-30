@@ -107,7 +107,7 @@ class Library(
   fun saveRecents() { store.set(C.K_RECENTS, JSONArray().apply { for (r in recents) put(JSONObject().put("k", r.k).put("n", r.n).put("u", JSONArray(r.u))) }.toString()) }
 
   /* —— 健康标记承载（分档生命周期函数在 check 层 Health 对象，这里只管持久化与挂标）—— */
-  fun saveHealth() { // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
+  fun saveHealth(): Boolean { // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
     val ks = healthMarks.keys.sortedBy { healthMarks[it]?.t ?: 0L }
     var n1 = 0; var n2 = 0
     for (k in ks) {
@@ -117,7 +117,7 @@ class Library(
     }
     val o = JSONObject()
     for ((k, e) in healthMarks) o.put(k, JSONObject().put("u", JSONArray(e.u)).put("t", e.t).put("t0", e.t0).put("n", e.n).put("perm", e.perm))
-    store.set(C.K_HEALTH, o.toString())
+    return store.setChecked(C.K_HEALTH, o.toString())
   }
   fun applyHealthToStations() { // 先清后挂（G P1-1）：体检复活只删 marks，行内 health 残留 "dead" 会把台继续隐藏到
     // 下次 reload——app.js patchHealth 复活即回归列表；先清后挂对 boot（本就全 null）无害
@@ -155,6 +155,10 @@ class Library(
   }
   fun resolve(key: String): Station? = stations.firstOrNull { it.key == key }
   fun resolveByUrl(u0: String): Station? = stations.firstOrNull { u0 in it.u }
+  fun resolveRecent(r: RecentEntry): Station? = if (r.u.isNotEmpty()) {
+    resolve(r.k)?.takeIf { s -> r.u.any { it in s.u } }
+      ?: r.u.asSequence().mapNotNull { u -> resolveByUrl(u) }.firstOrNull()
+  } else resolve(r.k)
 
   /** N2 m3u 泛导入分流（纯决策不变异，AIbot P1-1 语义修复）：库内可解析台（键优先、任一源 URL 兜底，
    *  resolveEntry 同口径；任一 URL 命中即整条算命中）→ favHits 交调用方批量恢复收藏；
@@ -195,8 +199,9 @@ class Library(
     for (s in RadioTxt.parse(myText)) { // 个人层常驻并入（只补源不覆盖）；⚠ 大括号必须显式——裸写双 if 的话
       val cur = byKey[s.key]            // else 会悬挂绑到内层 if（新键台永不并入的隐形 bug，测试逮住）
       if (cur != null) {
+        cur.personalUrls = cur.personalUrls + s.u
         for (u in s.u) if (!cur.u.contains(u)) cur.u.add(u)
-      } else { byKey[s.key] = s; byName.add(s.n) }
+      } else { s.personalUrls = s.u.toSet(); byKey[s.key] = s; byName.add(s.n) }
     }
     stations = byKey.values.toList()
     for (s in stations) { s.dCat = s.c; s.dName = s.n; s.dU = s.u.toList() } // 装配默认口径留底（↺恢复/撤回用）
@@ -214,7 +219,7 @@ class Library(
     favs = nf
     val seen = HashSet<String>(); val nr = ArrayList<RecentEntry>()
     for (r in recents) { // 回绑后按键去重：上游改名会让新旧两条解析到同一台
-      val st = resolveEntry(r.k, r.u)
+      val st = resolveRecent(r)
       val e = if (st != null) RecentEntry(st.key, st.n, st.u.take(6)) else r
       if (seen.add(e.k) && (e.u.isNotEmpty() || stations.any { it.key == e.k })) nr.add(e)
     }
@@ -253,6 +258,7 @@ class Library(
       }
       val add = ArrayList<String>()
       for (u in s.u) for (x in c.srcs[u] ?: emptyList()) if (x !in s.u && x !in add) add.add(x)
+      s.adjustedUrls = add.toSet()
       if (add.isNotEmpty()) s.u.addAll(add)
       if (s.u.size > C.SRC_TOTAL_CAP) s.u = s.u.take(C.SRC_TOTAL_CAP).toMutableList() // 每台最多 6 条（plan §5.4，review P1）：
       // 合并追加后对最终源集合统一封顶——保主源 u[0] 首位只裁台尾（原生超编同理）；详情/诊断同口径不漂移

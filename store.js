@@ -15,6 +15,7 @@
 
 const Store = {
   mode: 'local',  // 'local'（file:// 或后端失败降级，镜像即全部）| 'server'
+  readFailed: false, // HTTP 主源读取失败后的 local 降级；后续写入仍须保留 dirty 重推资格
   rev: 0,         // lastServerRev（服务端发号；调试/可观测用，不参与仲裁比较）
   sawData: false, // 本页见过非空服务端数据（boot/apply 置位，内存标志跨会话不持久——reload 后重新对账重建）
   pend: 0, bc: null,
@@ -22,7 +23,7 @@ const Store = {
                   // 镜像「看起来已一致」，但 App 内存还是旧态——apply 的重载判定必须比对实例基线而非共享镜像（review#37 P1-2）
   inflight: false, trailing: false, // flush 单飞串行 + 尾随重推（review#37 P1-4，见 flush 注释）
   KEYS: ['radio.favs', 'radio.recents', 'radio.health', 'radio.cfg', 'radio.songs', 'radio.volperst', 'radio.srcmem2',
-    'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg'],
+    'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg', 'radio.syncFreshness'],
 
   get dirty() { return localStorage.getItem('radio.storeDirty') === '1'; }, // 持久化标记（非白名单元键，原生读写防自触发推送）
   set dirty(v) { try { v ? localStorage.setItem('radio.storeDirty', '1') : localStorage.removeItem('radio.storeDirty'); } catch (_) {} },
@@ -43,15 +44,19 @@ const Store = {
   get(k) { return localStorage.getItem(k); },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} if (this.mem) this.mem[k] = v; this.schedule(); },
   remove(k) { try { localStorage.removeItem(k); } catch (_) {} if (this.mem) delete this.mem[k]; this.schedule(); },
-  schedule() { clearTimeout(this.pend); this.pend = setTimeout(() => this.flush(), 300); }, // 写放大护栏：音量条拖动等连续写攒批
+  schedule() {
+    if (this.mode === 'local' && this.readFailed) this.dirty = true; // 不等 debounce/POST，关页与重载也能保住失败期改动
+    clearTimeout(this.pend); this.pend = setTimeout(() => this.flush(), 300);
+  }, // 写放大护栏：音量条拖动等连续写攒批
 
   snapshot() { const o = {}; for (const k of this.KEYS) { const v = localStorage.getItem(k); if (v != null) o[k] = v; } return o; },
 
   async boot() { // App.boot 尾部异步调用：镜像先行渲染（首屏不等网络），此处才与后端对账（外部 review P1-3）
     if (!location.protocol.startsWith('http')) return;
     try {
-      const r = await fetch('/api/store').then(x => x.json());
-      if (!r || typeof r !== 'object' || typeof r.data !== 'object' || !r.data) return;
+      const r = await fetch('/api/store').then(x => { if (x.ok === false) throw new Error('store read failed'); return x.json(); });
+      if (!r || typeof r !== 'object' || typeof r.data !== 'object' || !r.data || Array.isArray(r.data)) { this.readFailed = true; return; }
+      this.readFailed = false;
       this.mode = 'server'; this.rev = r.rev || 0;
       const data = r.data;
       if (!Object.keys(data).length) { // 首次迁移：镜像作初始快照静默推上去（老用户无感）
@@ -61,7 +66,7 @@ const Store = {
       this.sawData = true; // 本页已知服务端非空（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
       if (this.dirty) return this.flush(); // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
       this.apply(data);
-    } catch (_) {} // 后端不可用：留 local 模式，镜像即全部
+    } catch (_) { this.readFailed = true; } // 后端不可用：留 local 模式；只在后续实际写入时置 dirty，不能回推只读旧镜像
   },
 
   /* 后端为准应用（键级合并，基线开跑前置修复）：后端有该键 = 该键最新写入在后端（覆盖本地）；后端快照缺键

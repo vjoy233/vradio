@@ -21,11 +21,11 @@
 ## 已冻结的共享代码（只读）
 
 - `model/Model.kt`：`Station`（key/u0/hidden/health/dCat/dName/dU）、`Cfg`、`HealthEntry`、`FavEntry`、`RecentEntry`、`SongRec`、`SrcMem`、`PState`、`PlayerUiState`。
-- `consts/Consts.kt`：`C`（13 键白名单/体检四常数/分档常数/决策链常数/歌史常数/UI 分类序等，每条带 Web 出处注释）。
+- `consts/Consts.kt`：`C`（14 键白名单/体检四常数/分档常数/决策链常数/歌史常数/UI 分类序等，每条带 Web 出处注释）。
 
 ## r4 扩展契约（B0 起生效，docs/plan-expansion-r4.md）
 
-- **仓库根 `contracts/` 是 Web/Android 双端共同契约面**：`radio-keys.json`（13 键白名单单一来源，三侧
+- **仓库根 `contracts/` 是 Web/Android 双端共同契约面**：`radio-keys.json`（14 键白名单单一来源，三侧
   store.js KEYS / server.js STORE_KEYS / C.KEYS 漂移由 Web `test/contracts.js` 与 Android `ContractTest.kt`
   双端拦截）、`source-diagnostic.json`、`quality-summary.json`、`metadata-event.json`、`backup-v3.schema.json`、
   `listen-stats-summary.json`（B3 收听统计：days 双端同构/写失败落盘确认模型/GET ?rev= 条件获取/409 机器可读
@@ -193,7 +193,7 @@ class Library(
 ### Backup.kt（导入导出五件套）
 ```kotlin
 object Backup {
-  fun exportAll(lib: Library, myText: String, at: Long): String          // {v:2, at, data:{13键快照}, my:[my-radio 行数组]}——D11 一步到位
+  fun exportAll(lib: Library, myText: String, at: Long): String          // {v:2, at, data:{14键快照}, my:[my-radio 行数组]}——D11 一步到位
   data class ImportPayload(val data: Map<String, String>, val my: List<String>?)   // my=null 表示 v1 无 my 字段
   fun parseImport(text: String): ImportPayload?                          // null=非法文件；data 白名单过滤（typeof string 才收）
   fun m3uFavs(lib: Library): String                                      // #EXTM3U + #VRADIO:FAV（app.js exportFavs 同款）
@@ -213,7 +213,7 @@ class Logos(private val filesDir: File, private val http: HttpText, private val 
   fun get(s: Station): String                   // 同步窥探绝不发请求：STARTER.l → 内置表 → 运行时缓存
   fun prime(s: Station, isFavOrPlaying: Boolean) // 仅收藏+正在播才异步解析：蜻蜓台频道页封面 <img class="img">、
                                                  // 其它查 Radio Browser byurl favicon；负缓存 7 天（C.LOGOS_NEG_MS）；
-                                                 // 缓存落 filesDir/logos-cache.json（可重建，不入 13 键主源）
+                                                 // 缓存落 filesDir/logos-cache.json（可重建，不入 14 键主源）
 }
 ```
 - 蜻蜓台判定与频道页 URL 换算照抄 logos.js；Radio Browser 端点照抄（`https://de1.api.radio-browser.info/json/stations/byurl?url=`…）。
@@ -225,7 +225,7 @@ class Logos(private val filesDir: File, private val http: HttpText, private val 
 - RadioTxt：#genre#/csv/m3u 三形态、同名并源、3+ 字段跳过、URL 非法丢行、真实 radio.txt 首中尾抽查。
 - Store：白名单 round-trip / 缺键 remove / 坏 JSON 容错 / 重启（重新 init）数据仍在。
 - Cfg：坏形状回退空配置、srcs 封顶清洗、URL 键过滤。
-- Backup：v2 导出→导入 round-trip；v1 导入（无 my）兼容不炸；非法 JSON → null；my 不进 13 键白名单。
+- Backup：v2 导出→导入 round-trip；v1 导入（无 my）兼容不炸；非法 JSON → null；my 不进 14 键白名单。
 - Library：装配管线（STARTER 去重/追加源挂尾不动 u[0]/手动隐藏彻底消失/死台隐藏的正在播例外）、收藏 URL 回绑、pushSong 去重与 FIFO。
 - 测试里 radio.txt 样例用内联小文本，不读真实大文件（冷启动 <1s）。
 
@@ -460,8 +460,8 @@ class LightUpdate(private val gh: Gh, private val filesDir: File) {
   lastPlaybackAt,latSum,latN,disconnects,modes[],lastDiag,lastPlayFail}}}}}`——每源聚合值 + 最近一次
   诊断 + 最近一次播放失败，不留完整历史。**与 Web 侧需要对齐的四个拍板（Web quality-store.js 实现
   时逐条对齐，不一致以本节修订为准）**：
-  1. **30 天窗近似**：存储无逐样本时间戳，「近 30 天成功率/样本数」= lastObservedAt 新鲜度门控
-     （行超 30 天无观察 → unknown）+ 全量计数器近似；
+  1. **累计计数 + 最近观察过期近似**：存储无逐样本时间戳，成功率/样本数使用全量累计计数器；
+     lastObservedAt 仅作新鲜度门控（lastObservedAt > 0 且距当前 ≥30 天 → unknown；为 0 时不触发该门），不代表滚动 30 天窗口；
   2. **连续失败** = 台级 `cf` 计数器（任一源 ok 清零、fail +1），`cf≥3` 一票否决进 poor；
   3. **metadata(icy|none|mixed)** 由观测 modes 派生（op 事件无 icy 字段）：纯 direct → icy、纯
      hls → none、混合 → mixed；

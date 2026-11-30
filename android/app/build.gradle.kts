@@ -2,6 +2,7 @@
 import java.util.Properties
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.security.MessageDigest
 
 plugins {
   id("com.android.application")
@@ -125,6 +126,21 @@ val copyRadioData by tasks.registering {
     val stamp = listOf("radio.txt", "logos.txt").mapNotNull(::lastIso)
       .maxByOrNull { parseIso(it) } ?: Instant.now().toString()
     File(out, "data-stamp.txt").writeText(stamp)
+    // 可信包内事实：完整历史 + 路径最后提交的原字节等于实际打包件；浅克隆/未提交数据均为未知。
+    fun git(vararg args: String): ByteArray? = runCatching {
+      val p = ProcessBuilder(listOf("git") + args).directory(repoRoot).start()
+      val bytes = p.inputStream.readBytes(); if (p.waitFor() == 0) bytes else null
+    }.getOrNull()
+    val fact = File(out, "radio-freshness.json"); fact.delete()
+    if (git("rev-parse", "--is-shallow-repository")?.toString(Charsets.UTF_8)?.trim() == "false") {
+      val sha = git("log", "-1", "--format=%H", "--", "radio.txt")?.toString(Charsets.UTF_8)?.trim()
+      val at = lastIso("radio.txt")?.let(::parseIso)?.toEpochMilli() ?: 0L
+      val bytes = File(out, "radio.txt").readBytes()
+      if (sha != null && sha.matches(Regex("[0-9a-f]{40}")) && at > 0 && git("show", "$sha:radio.txt")?.contentEquals(bytes) == true) {
+        val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        fact.writeText("""{"freshnessProvenance":"bundled-radio-commit","freshnessVersion":"$sha","freshnessAt":$at,"radioHash":"$hash"}""")
+      }
+    }
   }
 }
 

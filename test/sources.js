@@ -101,6 +101,16 @@ const euOf = (lines, metas) => ({
     assert.strictEqual(r.candidates[0].upstream, 'gao');
   });
 
+  await ok('国内上游失败时旧库不是上游证据，未知来源保持 unknown', async () => {
+    const root = tmpRoot();
+    seedRoot(root, '国际新闻·谈话,#genre#\r\nBBC Radio,http://old.example/bbc\r\n华语音乐,#genre#\r\n旧台,http://old.example/cn\r\n');
+    const r = await U.runPipeline(() => {}, { root, floor: 0, inputs: { cn: null, eu: null } });
+    const meta = JSON.parse(r.arts['radio-meta.json']);
+    for (const url of ['http://old.example/bbc', 'http://old.example/cn']) {
+      assert.strictEqual(meta.stations[url].sources[0].upstream, 'unknown');
+    }
+  });
+
   console.log('[4] 质量门矩阵（runPipeline 注入原料，floor=0；临时根目录）');
   const EU_OK = euOf(['Foo Radio [英国],http://eu.new/1.mp3']);
   await ok('good fixture：门通过、四生成物齐备、hash 产出', async () => {
@@ -122,6 +132,7 @@ const euOf = (lines, metas) => ({
     for (const f of [...U.SYNC_ASSETS, 'sync-manifest.json']) assert.ok(fs.existsSync(path.join(root, f)), f + ' 未生成');
     const m = JSON.parse(fs.readFileSync(path.join(root, 'sync-manifest.json'), 'utf8'));
     assert.strictEqual(m.files.length, 4);
+    assert.strictEqual(U.freshnessFact(root).provenance, 'pipeline-full');
     for (const f of m.files) {
       const buf = fs.readFileSync(path.join(root, f.path));
       assert.strictEqual(buf.length, f.bytes, f.path + ' bytes');
@@ -219,6 +230,7 @@ const euOf = (lines, metas) => ({
     assert.ok(r.report.reasons.some(x => x.key === 'eu-collapse' && x.bypassable));
     const s = U.publishResult(root, r, { entry: 'web' });
     assert.strictEqual(s.replacement, 'kept');
+    assert.strictEqual(U.freshnessFact(root), null, '保留旧层不能标记全量新鲜');
     const txt = fs.readFileSync(path.join(root, 'radio.txt'), 'utf8');
     assert.ok(txt.includes('Old EU 1 [英国]') && !txt.includes('http://eu.new/1.mp3'), '旧欧美层保留');
     assert.strictEqual(bytesOf(root, 'logos.txt'), oldLogos, '保留旧层时 logos 不重写');

@@ -158,9 +158,10 @@
   /* 详情中心（B1）/发现页（B3）遮罩（P3 基线遗留修复）：两容器此前无定位规则，hidden 揭开后按文档流渲染
      会把页面内容向下推开——补 #manage 同款全屏遮罩 + 居中卡片（.mbox 的 max-height 滚动随行）；
      紧凑/桌面通用（bug 修复非桌面增强，不做 ui-refresh 限定）；Esc/点遮罩/焦点归还既有逻辑不动。
-     z 层级：toast(11) ≥ manage/detail/discovery(10，同层按 DOM 序后者在上——⚙ 源管理里开详情时详情盖面板)
-     > songhist/keys(9) > sleepMenu/themeMenu/srcMenu/sideTools(6)；确认弹窗 #editorConfirm（P4 并行）另行最高 */
+     z 层级：确认弹窗(13) > toast(12) > detail(11) > manage/discovery(10)
+     > songhist/keys(9) > sleepMenu/themeMenu/srcMenu/sideTools(6) */
   #detail, #discovery { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; padding:16px; z-index:10; }
+  #detail { z-index:11; } /* 从发现页进入详情时覆盖发现页 */
   .mbox { background:var(--panel); border:1px solid var(--line); border-radius:12px; width:min(680px,100%); max-height:min(82vh,760px); display:flex; flex-direction:column; }
   .mhead { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:12px 14px; border-bottom:1px solid var(--line); }
   .mbox .seg { margin:10px 14px 0; }
@@ -197,7 +198,11 @@
   #detailBody { flex:1; overflow-y:auto; padding:10px 14px; margin:0; scrollbar-width:thin; scrollbar-color:var(--line) transparent; }
   /* 发现页（B3-C）：#detail 同范式浮层；行 = 全宽按钮（台名 + 分类 badge + 时间提示），点击统一起播 */
   #discBody { flex:1; overflow-y:auto; padding:10px 14px; margin:0; scrollbar-width:thin; scrollbar-color:var(--line) transparent; }
-  .discrow { display:flex; width:100%; justify-content:flex-start; gap:8px; margin:2px 0; font-size:13px; }
+  .disccard { display:flex; align-items:stretch; gap:4px; margin:2px 0; }
+  .discrow { display:flex; flex:1; min-width:0; justify-content:flex-start; gap:8px; font-size:13px; }
+  .discact { flex:none; min-width:44px; min-height:44px; padding:4px; font-size:18px; }
+  .discact[aria-pressed="true"] { color:var(--acc); }
+  .disccard button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
   .discrow .dn { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; }
   .dheadinfo { display:flex; gap:10px; align-items:center; }
   .dheadinfo .dstats { flex:1; min-width:0; }
@@ -217,8 +222,8 @@
   .dacts { display:flex; gap:8px; flex-wrap:wrap; padding:4px 0; }
   .dmore { font-size:15px; } /* 行/卡「详情」图标钮：.fav 同款无边框图标钮 */
   /* 统一确认弹窗层（ui-redesign §6.8，P4）：#editorConfirm 唯一实例，#manage 同款遮罩机制（hidden div，
-     不引入 <dialog> 新机制）+ .mbox 复用样式；z-index 高于维护面板(10)/toast(11)——确认是最上层模态 */
-  #editorConfirm { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; padding:16px; z-index:12; }
+     不引入 <dialog> 新机制）+ .mbox 复用样式；z-index 高于维护面板(10)/toast(12)——确认是最上层模态 */
+  #editorConfirm { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; padding:16px; z-index:13; }
   #editorConfirm .ecbox { width:min(460px,100%); }
   .btn.acc { color:var(--acc); border-color:var(--acc); } /* 确认弹窗主动作（保存/确认撤回等） */
   .btn.acc:disabled { opacity:.5; }
@@ -300,7 +305,7 @@
   .badge.permb { color:var(--warn); border-color:var(--warn); } /* 「已停运」徽标（R1 拍板分档区分，排查场景一眼分清没救的） */
   /* toast（R1 拍板新增）：后台任务专用通告（增量体检/自动基线），与 #status 分工不双写（读屏不念两遍）；
      action 按钮 = 一次性确认门槛（基线开跑）。常驻实例用 bottom 上移避开 footer */
-  #toast { position:fixed; right:14px; bottom:76px; display:flex; gap:10px; align-items:center; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; max-width:min(400px,84vw); font-size:12px; line-height:1.5; box-shadow:0 8px 24px rgba(0,0,0,.25); z-index:11; }
+  #toast { position:fixed; right:14px; bottom:76px; display:flex; gap:10px; align-items:center; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; max-width:min(400px,84vw); font-size:12px; line-height:1.5; box-shadow:0 8px 24px rgba(0,0,0,.25); z-index:12; }
   #toast span { flex:1; min-width:0; }
   @media (prefers-reduced-motion: no-preference) { #toast:not([hidden]) { animation:fadein .14s ease-out; } }
   @media (max-width:640px) {
@@ -346,7 +351,7 @@
     /* 层级（更多工具弹层遮挡修复）：sticky 必自建层叠上下文且 z-index:auto 时按树序先画——主列的层叠创建者
        （#cats 的 mask-image 渐隐、header/.card.playing 的 relative、播放中唱片 .vinyl.running 的 transform
        动画）都按树序后画、整体盖过侧栏，#sideTools 的 z:6 被困在侧栏上下文里，弹层下缘被压不可点。
-       z-index:1 抬侧栏到主列内容之上；toast(11)/维护面板(10)/详情(10) 等根级固定层仍在其上，紧凑布局不受影响 */
+       z-index:1 抬侧栏到主列内容之上；toast(12)/维护面板(10)/详情(11) 等根级固定层仍在其上，紧凑布局不受影响 */
     html.ui-refresh .desktop-sidebar { display:flex; flex-direction:column; gap:24px; position:sticky; top:0; align-self:start; max-height:100dvh; padding:20px 14px 16px; min-width:0; z-index:1; }
     html.ui-refresh .side-brand { padding:0 10px 4px; }
     html.ui-refresh .side-brand b { display:block; font-size:22px; font-weight:700; letter-spacing:.02em; }
@@ -618,6 +623,7 @@
     <div id="mData" hidden>
       <div class="mnote">备份、导入、重置各自一次提交、互不隶属电台编辑草稿；执行前会先处理未保存的草稿，预览确认后生效。</div>
       <div id="mDataEnv"></div>
+      <label>数据新鲜度提醒 <select id="freshnessSetting"><option value="7">7 天</option><option value="14">14 天</option><option value="30">30 天</option><option value="off">关闭</option></select></label>
       <div class="dsec2">
         <div class="dcard">
           <b>完整备份</b>
@@ -695,7 +701,7 @@
 <script src="quality-store.js"></script>
 <script src="metadata.js"></script>
 <script src="listen-stats.js"></script><script src="playlist-import.js"></script>
-<script src="backup.js"></script><script src="app.js"></script>
+<script src="backup.js"></script><script src="freshness.js"></script><script src="app.js"></script>
 <script src="sync.js"></script>
 </body>
 </html>

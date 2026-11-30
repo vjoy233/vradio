@@ -81,7 +81,7 @@ function mkSync(over) {
       calls.patch.push({ n: s.n, ok: okFlag, stamp: stamp });
       return okFlag ? 'ok' : (over.permOf && over.permOf(s) ? 'perm' : 'sus');
     },
-    saveHealth() { calls.save++; },
+    saveHealth() { calls.save++; if (over.saveThrow && (typeof over.saveThrow !== 'function' || over.saveThrow(calls.save))) throw new Error('save 注入异常'); },
     render() { calls.render++; },
     visible(all) { calls.visible.push(all); return over.visible || stations.filter(s => all || !s.health); },
     scopeFavRecent(n) { calls.scopeFR.push(n); return over.favRecent || []; },
@@ -116,6 +116,7 @@ function mkSync(over) {
       if (f.checkFail) return Promise.reject(new Error(f.checkFail));
       return Promise.resolve({ json: function () { return Promise.resolve(f.checkBody(url)); } });
     }
+    if (url === '/api/freshness') return Promise.resolve({ json: () => Promise.resolve({ fact: over.fact || null }) });
     if (url === '/api/sync') {
       if (over.holdSync && !opt.body) return new Promise(res => f.syncGates.push(function () { res({ json: function () { return Promise.resolve(f.syncBody(url, opt)); } }) }));
       if (f.syncFail) return Promise.reject(new Error(f.syncFail));
@@ -126,6 +127,7 @@ function mkSync(over) {
   };
   const sb = sandbox({ clock: clock, ls: ls, document: doc, fetch: fetch, location: over.location,
     globals: { $: function (id) { return doc.getElementById(id); }, App: app, Store: store, QualityStore: qs,
+      Freshness: require('../freshness'), Player: { connecting: false, audio: { paused: true } },
       keyOf: function (s) { return s.c + '|' + s.n; } } });
   vm.createContext(sb);
   vm.runInContext(SRC.slice(0, BOOT.index) + '\nthis.Sync = Sync;', sb, { filename: 'sync.js' });
@@ -135,6 +137,107 @@ function mkSync(over) {
 }
 
 (async () => {
+  await ok('新鲜度只提醒，点击才同步；稍后记录 24 小时且不伪造成功', async () => {
+    const t = mkSync(); t.el('toast').hidden = true;
+    await t.Sync.scheduleFreshness();
+    assert.strictEqual(t.calls.toast.length, 1);
+    assert.strictEqual(t.f.calls.filter(x => x.url === '/api/sync').length, 0);
+    t.calls.toast[0].opt.onDismiss();
+    const p = JSON.parse(t.store.get('radio.syncFreshness'));
+    assert.strictEqual(p.dismissedUntil, 1000 + 86400000);
+    assert.strictEqual(p.lastSuccessAt, undefined);
+    await t.Sync.scheduleFreshness(); assert.strictEqual(t.calls.toast.length, 1);
+  });
+  await ok('提醒被替换后重新排队，不记 24 小时关闭', async () => {
+    const t = mkSync(); t.el('toast').hidden = true;
+    await t.Sync.scheduleFreshness(); t.calls.toast[0].opt.onReplace();
+    assert.strictEqual(t.Sync.freshnessShown, false);
+    assert.strictEqual(JSON.parse(t.store.get('radio.syncFreshness')).dismissedUntil, 0);
+    t.clock.tick(60000); await t.Sync.scheduleFreshness();
+    assert.strictEqual(t.calls.toast.length, 2);
+  });
+  await ok('强制同步在途时延后提醒', async () => {
+    const t = mkSync(); t.el('toast').hidden = true;
+    const run = t.Sync.forceSync('hash');
+    assert.strictEqual(t.Sync.syncInFlight, true);
+    await t.Sync.scheduleFreshness(); assert.strictEqual(t.calls.toast.length, 0);
+    await run; assert.strictEqual(t.Sync.syncInFlight, false);
+  });
+  await ok('播放中延迟提醒，不触发同步', async () => {
+    const t = mkSync(); t.el('toast').hidden = true; t.sb.Player.audio.paused = false;
+    await t.Sync.scheduleFreshness();
+    assert.strictEqual(t.calls.toast.length, 0); assert.strictEqual(t.f.calls.length, 0);
+  });
+  await ok('新鲜度点击进入既有质量门，拦截不发布', async () => {
+    const t = mkSync({ syncBody: { gated: true, ok: false, report: { reasons: [], oldTotal: 10, newTotal: 1 } } });
+    t.el('toast').hidden = true; await t.Sync.scheduleFreshness();
+    await t.calls.toast[0].opt.action.fn();
+    assert.strictEqual(t.f.calls.filter(x => x.url === '/api/sync').length, 1);
+    assert.ok(t.el('status').textContent.includes('质量门'));
+    assert.strictEqual(JSON.parse(t.store.get('radio.syncFreshness')).lastSuccessAt, undefined);
+  });
+  await ok('基线被手动抢占后迟到结果不写入，也不释放后续静默任务', async () => {
+    const A = st('新闻', 'A', ['http://a/1']);
+    const t = mkSync({ baselineList: [A], favRecent: [A], visible: [A], holdCheck: true,
+      checkBody: () => ({ ok: false, results: [{ url: 'http://a/1', code: 'NETWORK' }] }) });
+    const baseline = t.Sync.baseline(); await drain();
+    const old = t.f.checkGates.shift();
+    const manual = t.Sync.health(); await drain();
+    assert.strictEqual(t.store.get('radio.baselineProg'), '[]');
+    assert.strictEqual(t.calls.save, 1, '抢占前持久化已确认标记');
+    t.f.releaseCheck(); await manual;
+    const next = t.Sync.silentHealth(); await drain();
+    old(); await baseline;
+    assert.strictEqual(t.Sync.busy, 'silent', '旧任务不得释放新 owner');
+    assert.strictEqual(t.calls.patch.length, 1, '旧响应不写健康');
+    assert.strictEqual(t.qs.calls.length, 1, '旧响应不写质量');
+    assert.strictEqual(t.store.get('radio.baselineProg'), '[]', '旧响应不写进度');
+    assert.strictEqual(t.store.get('radio.baseline'), null);
+    t.f.releaseCheck(); await next;
+  });
+  await ok('抢占收尾持久化抛错仍允许手动运行并释放互斥', async () => {
+    const A = st('新闻', 'A', ['http://a/1']);
+    const t = mkSync({ baselineList: [A], visible: [], holdCheck: true, saveThrow: true });
+    const old = t.Sync.baseline(); await drain();
+    await assert.rejects(t.Sync.health(), /save 注入异常/);
+    assert.strictEqual(t.Sync.busy, ''); assert.strictEqual(t.Sync.owner, null);
+    assert.strictEqual(t.store.get('radio.baselineProg'), null);
+    assert.ok(t.calls.toast.some(x => x.msg.includes('保存失败')));
+    t.f.releaseCheck(); await old;
+    assert.strictEqual(t.Sync.busy, '');
+  });
+  await ok('基线中断落盘抛错仍释放 owner', async () => {
+    const A = st('新闻', 'A', ['http://a/1']);
+    const t = mkSync({ baselineList: [A], holdCheck: true, saveThrow: true });
+    const p = t.Sync.baseline(); await drain();
+    t.Sync.silentAbort = true; t.f.releaseCheck();
+    await p;
+    assert.strictEqual(t.store.get('radio.baselineProg'), null);
+    assert.ok(t.calls.toast.some(x => x.msg.includes('保存失败')));
+    assert.strictEqual(t.Sync.busy, ''); assert.strictEqual(t.Sync.owner, null);
+  });
+  await ok('基线部分确认后保存失败，不推进已有进度', async () => {
+    const list = Array.from({ length: 27 }, (_, i) => st('新闻', 'N' + i, ['http://n/' + i]));
+    const t = mkSync({ baselineList: list, holdCheck: true, saveThrow: n => n >= 2 });
+    const p = t.Sync.baseline();
+    for (let i = 0; i < 13; i++) { await drain(); t.f.releaseCheck(); }
+    await drain();
+    const saved = JSON.parse(t.store.get('radio.baselineProg'));
+    assert.strictEqual(saved.length, 25);
+    t.f.releaseCheck(); await p;
+    assert.strictEqual(JSON.parse(t.store.get('radio.baselineProg')).length, 25);
+    assert.strictEqual(t.store.get('radio.baseline'), null);
+    assert.ok(t.calls.toast.some(x => x.msg.includes('保存失败')));
+  });
+  await ok('增量抢占保存异常仍收起旧 toast', async () => {
+    const A = st('新闻', 'A', ['http://a/1']);
+    const t = mkSync({ stations: [A], visible: [], holdCheck: true, saveThrow: true });
+    const p = t.Sync.incHealth(['A']); await drain();
+    await assert.rejects(t.Sync.health(), /save 注入异常/);
+    assert.strictEqual(t.el('toast').hidden, true);
+    assert.ok(t.calls.toast.some(x => x.msg.includes('保存失败')));
+    t.f.releaseCheck(); await p;
+  });
   console.log('[1] runCheck 执行器：逐台探活/前 4 源/分档计数/网络失败不落标/禁用源/诊断/并发/中止');
   await ok('逐台 fetch /api/check?detail=1，6 源台只测前 4 源（不变量：探活批量封顶 4）', async () => {
     const s6 = st('新闻', '六源台', ['http://a/1', 'http://a/2', 'http://a/3', 'http://a/4', 'http://a/5', 'http://a/6']);
@@ -368,7 +471,7 @@ function mkSync(over) {
     assert.strictEqual(t.el('status').textContent, '哨兵', '静默全程不碰状态栏');
     assert.strictEqual(t.calls.toast.length, 0, '静默复测无 toast（与 incHealth 两态区分）');
   });
-  await ok('被手动接管（silentAbort）：跳过 saveHealth/render（手动收尾），已测标记有效', async () => {
+  await ok('被手动接管：迟到结果不写入，旧任务不收尾', async () => {
     const t = mkSync({ favRecent: [st('新闻', 'A', ['http://a/1'])], holdCheck: true, visible: [] });
     const p = t.Sync.silentHealth(); await drain();
     assert.strictEqual(t.Sync.busy, 'silent');
@@ -376,7 +479,7 @@ function mkSync(over) {
     const saveMid = t.calls.save, renderMid = t.calls.render;
     assert.strictEqual(t.Sync.silentAbort, true);
     t.f.releaseCheck(); await p; await drain();
-    assert.strictEqual(t.calls.patch.length, 1, '已测台标记落内存（幂等有效）');
+    assert.strictEqual(t.calls.patch.length, 0, '抢占后迟到结果不得写入');
     assert.strictEqual(t.calls.save, saveMid, '静默被接管不落盘（手动已收尾）');
     assert.strictEqual(t.calls.render, renderMid, '静默被接管不渲染');
     assert.strictEqual(t.Sync.busy, '', 'busy 归手动 finally 所有');
@@ -406,16 +509,16 @@ function mkSync(over) {
     assert.strictEqual(t.calls.save, 1);
     assert.strictEqual(t.calls.render, 1);
   });
-  await ok('被手动接管（silentAbort）：收起常驻 toast 且已测标记有效、无完成态', async () => {
+  await ok('被手动接管：收起常驻 toast，迟到结果不写入', async () => {
     const t = mkSync({ stations: [st('新闻', 'A台', ['http://a/1'])], holdCheck: true, visible: [] });
     const p = t.Sync.incHealth(['A台']); await drain();
     assert.strictEqual(t.calls.toast.length, 1, '开场常驻已出');
     await t.Sync.health(); // 手动接管
     t.f.releaseCheck(); await p; await drain();
     assert.strictEqual(t.el('toast').hidden, true, '让位时显式收起 toast（AIbot P2-2）');
-    assert.strictEqual(t.calls.patch.length, 1, '已测标记有效（幂等）');
+    assert.strictEqual(t.calls.patch.length, 0, '抢占后迟到结果不得写入');
     assert.strictEqual(t.calls.toast.length, 1, '无完成 toast');
-    assert.strictEqual(t.calls.save, 1, '不重复落盘（手动收尾口径）');
+    assert.strictEqual(t.calls.save, 2, '抢占前及手动结束各落盘一次');
   });
   await ok('runCheck 异常 → catch 兜底收 toast、busy 复位（不卡静默互斥）', async () => {
     const t = mkSync({ stations: [st('新闻', 'A台', ['http://a/1'])], patchThrow: () => true });
@@ -442,7 +545,7 @@ function mkSync(over) {
     const posts = t.f.calls.filter(c => c.url === '/api/sync');
     assert.strictEqual(JSON.parse(posts[1].opt.body).forceToken, 'tk1', '带 token 强制发布');
     assert.strictEqual(posts[1].opt.headers['Content-Type'], 'application/json');
-    assert.strictEqual(t.el('status').textContent, '同步完成：共 90 台（+0；欧美音乐 90 个实测可用）', '强制成功进 syncDone');
+    assert.strictEqual(t.el('status').textContent, '同步完成：共 90 台（+0；国内更新状态未知；欧美音乐 90 个实测可用）', '强制成功进 syncDone');
     assert.strictEqual(t.calls.reload, 1, 'reloadMain 重拉重并');
     assert.strictEqual(t.span('syncBtn').textContent, '同步源', '按钮复位');
   });
@@ -486,7 +589,7 @@ function mkSync(over) {
     assert.strictEqual(t.el('syncBtn').disabled, false, '收尾复位');
     assert.strictEqual(t.span('syncBtn').textContent, '同步源');
     assert.strictEqual(t.el('prog').hidden, true);
-    assert.strictEqual(t.el('status').textContent, '同步完成：共 10 台（+0；欧美音乐 8 个实测可用）');
+    assert.strictEqual(t.el('status').textContent, '同步完成：共 10 台（+0；国内更新状态未知；欧美音乐 8 个实测可用）');
   });
 
   console.log('[8] forceSync');
@@ -511,7 +614,7 @@ function mkSync(over) {
     await t.Sync.forceSync('h9'); await drain();
     assert.strictEqual(JSON.parse(t.f.calls.filter(c => c.url === '/api/sync/force-token')[0].opt.body).reportHash, 'h9', 'token 绑定报告指纹');
     assert.strictEqual(t.calls.reload, 1);
-    assert.strictEqual(t.el('status').textContent, '同步完成：共 50 台（+5；欧美音乐 10 个实测可用；已强制替换）');
+    assert.strictEqual(t.el('status').textContent, '同步完成：共 50 台（+5；国内更新状态未知；欧美音乐 10 个实测可用；已强制替换）');
   });
 
   console.log('[9] syncDone');
@@ -525,9 +628,9 @@ function mkSync(over) {
   await ok('汇总文案分支：delta 正负/euKept 有无/replacement forced·kept', async () => {
     const t = mkSync();
     await t.Sync.syncDone({ total: 100, delta: -3, added: 2, removed: 5, euKept: 40, replacement: 'kept' });
-    assert.strictEqual(t.el('status').textContent, '同步完成：共 100 台（-3；新增 2 台、消失 5 台；欧美音乐 40 个实测可用；欧美层保留旧数据）');
+    assert.strictEqual(t.el('status').textContent, '同步完成：共 100 台（-3；新增 2 台、消失 5 台；国内更新状态未知；欧美音乐 40 个实测可用；欧美层保留旧数据）');
     await t.Sync.syncDone({ total: 90, delta: 5, euKept: null, replacement: 'forced' });
-    assert.strictEqual(t.el('status').textContent, '同步完成：共 90 台（+5；欧美音乐未更新（已保留旧列表）；已强制替换）');
+    assert.strictEqual(t.el('status').textContent, '同步完成：共 90 台（+5；国内更新状态未知；欧美音乐未更新（已保留旧列表）；已强制替换）');
     assert.strictEqual(t.calls.favsGone.length, 0, '无 removedNames 不比对');
   });
   await ok('收藏台消失点名：favsGone(名+URL 双通道)，≤5 全列、>5 截断「等 N 个」', async () => {

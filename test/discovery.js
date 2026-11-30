@@ -3,7 +3,7 @@
 // （good 且 directCount>0）、最近新增（firstSeenAt 排序/无 meta 为空）、最近恢复（只认转移记录）、有曲讯
 // （metadata==icy）、未听过（键/URL 双口径）、手动隐藏彻底过滤、dead 默认过滤（正在播例外）、每组 20 上限、
 // 排序稳定（时间降序 + identityUrl 字典序）、同一台跨组不重复。
-const assert = require('assert'), path = require('path');
+const assert = require('assert'), fs = require('fs'), path = require('path');
 const { buildDiscovery } = require(path.join(__dirname, '..', 'app.js'));
 
 let pass = 0, fail = 0;
@@ -15,12 +15,13 @@ const row = (i, extra = {}) => Object.assign({
   hidden: false, dead: false, om: 0,
 }, extra);
 const qa = (extra = {}) => Object.assign({ identityUrl: '', sourceCount: 1, directCount: 1, okCount: 10, failCount: 0,
-  lastOkAt: 0, lastFailAt: 0, lastPlaybackAt: 0, lastObservedAt: 0, avgLatencyMs: 100, disconnects: 0,
+  lastOkAt: 0, lastFailAt: 0, lastPlaybackAt: 0, lastObservedAt: 1000, avgLatencyMs: 100, disconnects: 0,
   metadata: 'icy', stability: 'unknown' }, extra);
 const run = (rows, opt = {}) => buildDiscovery(Object.assign({
   rows, quality: (u0) => opt.q && opt.q[u0] || null, meta: opt.meta || null,
   recents: opt.recents || [], revives: opt.revives || new Map(),
-  playingKey: opt.playingKey || '', connectingKey: opt.connectingKey || '',
+  playingKey: opt.playingKey || '', connectingKey: opt.connectingKey || '', now: 10000,
+  explain: require('../quality-store').qExplain,
 }, opt.input || {}));
 const names = g => g.map(r => r.n);
 
@@ -104,6 +105,83 @@ ok('同一台可跨组：精选 + 未听过 + 稳定直连同时命中', () => {
 ok('纯函数：Node 直跑无 DOM/网络依赖（不产生网络请求）', () => {
   const d = run([row(1)]); // 在无 fetch/document 的 Node 侧同步完成即证明本地派生
   assert.ok(d && d.groups);
+});
+
+ok('稳定直连文案保守，不虚称滚动时间窗口', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  assert(source.includes("['stable', '稳定直连', '累计质量评级良好且有直流源']"));
+  assert(!source.includes('近 30 天稳定性 good 且有直流源'));
+});
+
+ok('稳定直连行为：由 qSummary/qStability 生成累计质量，近期可进、超窗不进', () => {
+  const { qSummary } = require('../quality-store');
+  const now = 40 * 86400000;
+  const source = 'https://s1/live';
+  const station = { cf: 0, sources: { [source]: {
+    okCount: 4, failCount: 0, lastOkAt: now - 86400000, lastFailAt: 0, lastPlaybackAt: 0,
+    latSum: 400, latN: 4, disconnects: 0, modes: ['direct'], lastDiag: null, lastPlayFail: null,
+  } } };
+  const fresh = qSummary({ [source]: station }, source, [source], now);
+  const staleStation = JSON.parse(JSON.stringify(station));
+  staleStation.sources[source].lastOkAt = now - 31 * 86400000;
+  const stale = qSummary({ [source]: staleStation }, source, [source], now);
+  assert.strictEqual(fresh.stability, 'good');
+  assert.deepStrictEqual(names(run([row(1)], { q: { [source]: fresh }, input: { now } }).groups.stable), ['台1']);
+  assert.strictEqual(stale.stability, 'unknown');
+  assert.deepStrictEqual(names(run([row(1)], { q: { [source]: stale }, input: { now } }).groups.stable), []);
+});
+
+ok('验证仅接受关联源的近期同步事实，排除过期、未来和未知证明', () => {
+  const now = 40 * 86400000, mk = (url, t, verification = 'sync') => ({url, lastVerifiedAt:t, verification});
+  const rows = [row(1), row(2), row(3), row(4), row(5)];
+  const meta = {stations:{}};
+  rows.forEach((r, i) => { meta.stations[r.u0] = {sources:[mk(r.u0, [now-1, now-30*86400000, now+1, now-2, now-3][i], i === 3 ? 'unknown' : 'sync')]}; });
+  meta.stations[rows[4].u0].sources[0].url = 'https://unrelated';
+  assert.deepStrictEqual(names(run(rows, {meta, input:{now}}).groups.recentlyVerified), ['台1']);
+});
+ok('质量关注仅取可信差异样本，来源混合且不推断分类', () => {
+  const { qExplain } = require('../quality-store');
+  const now = 10000, rows = [row(1, { origins:['personal','adjusted'] }), row(2)];
+  const meta = {stations:{'https://s1/live':{sources:[{url:'https://s1/live',upstream:'gao'}]}}};
+  const d = run(rows, {meta, q:{'https://s1/live':qa({okCount:2,failCount:1,lastObservedAt:9000,stability:'fair'})}, input:{now,explain:qExplain}});
+  assert.deepStrictEqual(names(d.groups.needsAttention), ['台1']);
+  assert.deepStrictEqual(d.groups.needsAttention[0].origins, ['adjusted','gao','personal']);
+  assert.strictEqual(d.groups.unheard.find(x => x.n === '台2').explain.level, 'unknown');
+});
+ok('跨端共享 fixture：全部分组及排序、可见性和 URL 回绑', () => {
+  const f = require('../contracts/fixtures/discovery.json');
+  const rows = f.stations.map(s => ({ k:'X|'+s.name, n:s.name, c:'X', u0:s.id, u:[s.id], om:s.starter, hidden:s.hidden, dead:s.dead }));
+  const q = {}, stations = {}, revives = new Map();
+  f.stations.forEach(s => {
+    if (s.quality) q[s.id] = s.quality;
+    stations[s.id] = {firstSeenAt:s.firstSeenAt, sources:[{url:s.id, verification:'sync', lastVerifiedAt:s.verifiedAt}]};
+    if (s.recoveredAt) revives.set(s.id, s.recoveredAt);
+  });
+  const d = buildDiscovery({rows, quality:u => q[u] || null, meta:{stations}, revives,
+    recents:[{u:f.recentUrls}], playingKey:'X|'+f.playing, connectingKey:'X|'+f.connecting, now:f.now,
+    explain:q => ({level:q && q.stability || 'unknown', action:q && q.stability === 'fair' ? 'retest' : 'none'})});
+  for (const key of Object.keys(f.expected)) assert.deepStrictEqual(names(d.groups[key]), f.expected[key], key);
+});
+ok('发现组实际渲染累计稳定性及最近观测有效提示（含无数据态）', () => {
+  const fs = require('fs'), vm = require('vm');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+  const m = src.match(/\nApp\.boot\(\);\s*$/) || src.match(/\nif \(typeof document !== 'undefined'\) App\.boot\(\);[\s\S]*$/);
+  assert.ok(m);
+  const body = {}, sb = { console, document: { getElementById: () => body },
+    QualityStore: { summary: () => qa({ stability: 'good', directCount: 1, lastObservedAt: Date.now() - 1000 }) },
+    qExplain: require('../quality-store').qExplain, FEATURES: { sourceExplain: true }, Player: {} };
+  vm.createContext(sb); vm.runInContext(src.slice(0, m.index) + '\nthis.App = App;', sb);
+  const app = sb.App; app.state.stations = [{ c: '分类', n: '电台', u: ['https://s/live'] }];
+  app.cfg = { hideC: {} }; app.recents = []; app.revives = new Map();
+  app.renderDiscovery();
+  assert.ok(body.innerHTML.includes('累计质量评级良好且有直流源'));
+  assert.ok(!body.innerHTML.includes('近 30 天稳定性'));
+  assert.ok(body.innerHTML.includes('稳定直连'));
+  assert.ok(body.innerHTML.includes('电台'));
+  assert.ok(!body.innerHTML.includes('暂无质量数据'));
+  sb.QualityStore.summary = () => null; app.renderDiscovery();
+  assert.ok(body.innerHTML.includes('累计质量评级良好且有直流源'));
+  assert.ok(body.innerHTML.includes('暂无质量数据'));
 });
 
 console.log(`\n${pass} 通过，${fail} 失败`);

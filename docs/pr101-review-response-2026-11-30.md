@@ -25,4 +25,4 @@ P2-4 的超过单轮 500 项场景按 owner 选择改为完整持久入队、分
 
 ## 验证
 
-`npm test`：43 文件通过。Android `test`（Debug/Release 各 507 项，0 失败、2 既有跳过）与 `compileDebugAndroidTestKotlin` 通过；新增共享 URL 最近回绑、固定 radio 提交新鲜度、包内内容见证及告警代际回归。页面横条保留独立标题和“知道了”动作，以维持现有设备测试的可访问定位。编译不等于设备验收，设备门继续保留。
+`npm test`：43 文件通过。Android `test`（Debug/Release 各 508 项，0 失败、2 既有跳过）与 `compileDebugAndroidTestKotlin` 通过；新增共享 URL 最近回绑、固定 radio 提交新鲜度、包内内容见证及告警代际回归。页面横条保留独立标题和“知道了”动作，以维持现有设备测试的可访问定位。编译不等于设备验收，设备门继续保留。

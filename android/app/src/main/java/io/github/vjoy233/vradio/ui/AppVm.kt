@@ -1049,7 +1049,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   }
 
   /** 源动作编排（B1）：排序/禁用走 Library 整表写（reapplyCfg 即时生效）；恢复默认两动作彼此独立——
-   *  「恢复默认播放源」只清 srcmem2（人工序/禁用保留），「撤销人工源排序」只删 srcManualOrder。 */
+   *  「恢复默认播放源」清 srcmem2，当前台重播（人工序/禁用保留）；「撤销人工源排序」只删 srcManualOrder。 */
   fun srcEdit(s: Station, act: SourceAction) = viewModelScope.launch(Dispatchers.Main) {
     when (act) {
       is SourceAction.Move -> runCatching { lib.srcMove(s, act.index, act.up) }

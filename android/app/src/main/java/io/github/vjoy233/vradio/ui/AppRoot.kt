@@ -95,7 +95,10 @@ fun AppRoot() {
     }
     Column(Modifier.fillMaxSize().background(pal.bg)) {
       if (scopeWarning) Row(Modifier.statusBarsPadding().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("电台体检范围可能不完整。新增台仍待体检；旧同步中断时范围未知，可在设置中全量体检。", Modifier.weight(1f), color = pal.dim)
+        Column(Modifier.weight(1f)) {
+          Text("电台体检范围可能不完整", color = pal.dim)
+          Text("新增台仍待体检；旧同步中断时范围未知，可在设置中全量体检。", color = pal.dim)
+        }
         TextButton(onClick = vm::acknowledgeHealthScopeWarning) { Text("知道了") }
       }
     Box(Modifier.weight(1f)) {

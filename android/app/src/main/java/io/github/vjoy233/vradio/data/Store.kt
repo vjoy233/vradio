@@ -18,13 +18,15 @@ object Store {
   private var trusted = false
   // Non-zero random-ish epoch avoids ABA across init()/directory switches; monotonic thereafter.
   private var version = System.nanoTime().let { if (it == Long.MAX_VALUE) 1L else it }
+  private var healthVersion = version
   private fun canBump() = version != Long.MAX_VALUE
-  private fun bumpVersion() {
+  private fun bumpVersion(healthChange: Boolean = true) {
     if (!canBump()) throw IllegalStateException("store version exhausted")
     version++
+    if (healthChange) healthVersion = version
   }
 
-  data class VersionedSnapshot(val data: Map<String, String>, val version: Long)
+  data class VersionedSnapshot(val data: Map<String, String>, val version: Long, val healthVersion: Long)
   enum class ApplyOutcome { SUCCESS, CONFLICT, WRITE_FAILED, NOT_INITIALIZED }
   data class ApplyResult(val outcome: ApplyOutcome, val version: Long) { val ok get() = outcome == ApplyOutcome.SUCCESS }
 
@@ -65,10 +67,10 @@ object Store {
   @Synchronized fun get(k: String): String? = mem[k]
 
   @Synchronized
-  fun set(k: String, v: String) { if (!trusted || !canBump()) return; mem[k] = v; bumpVersion(); persist() }
+  fun set(k: String, v: String) { if (!trusted || !canBump()) return; mem[k] = v; bumpVersion(k == C.K_HEALTH || k == C.K_CFG); persist() }
 
   @Synchronized
-  fun remove(k: String) { if (!trusted || !canBump()) return; mem.remove(k); bumpVersion(); persist() }
+  fun remove(k: String) { if (!trusted || !canBump()) return; mem.remove(k); bumpVersion(k == C.K_HEALTH || k == C.K_CFG); persist() }
 
   /** 单键 copy-on-write：不改变 set/remove 旧语义，调用方可观察真实落盘结果。 */
   @Synchronized
@@ -76,7 +78,7 @@ object Store {
     if (!trusted || file == null || !canBump()) return false
     val had = mem.containsKey(k); val old = mem[k]
     mem[k] = v
-    bumpVersion()
+    bumpVersion(k == C.K_HEALTH || k == C.K_CFG)
     if (persist()) return true
     if (had) mem[k] = old!! else mem.remove(k)
     return false
@@ -87,7 +89,7 @@ object Store {
     if (!trusted || file == null || !canBump()) return false
     val had = mem.containsKey(k); val old = mem[k]
     mem.remove(k)
-    bumpVersion()
+    bumpVersion(k == C.K_HEALTH || k == C.K_CFG)
     if (persist()) return true
     if (had) mem[k] = old!!
     return false
@@ -99,10 +101,11 @@ object Store {
   }
 
   @Synchronized
-  fun snapshotVersioned(): VersionedSnapshot = VersionedSnapshot(snapshotLocked(), version)
+  fun snapshotVersioned(): VersionedSnapshot = VersionedSnapshot(snapshotLocked(), version, healthVersion)
 
   @Synchronized
   fun versionIs(expected: Long): Boolean = trusted && version == expected
+  @Synchronized internal fun healthVersionIs(expected: Long): Boolean = trusted && healthVersion == expected
 
   /** 私有操作历史不进入 snapshot/备份，所有既有写入与导入补偿经 unknown 原样保留。 */
   @Synchronized internal fun healthReceipts(): Set<String> {
@@ -137,7 +140,7 @@ object Store {
   /** 健康 + 回执唯一提交点：先写新对象，成功后换内存；失败/冲突不发回执。 */
   @Synchronized internal fun commitHealth(raw: String, ids: Set<String>, expected: Long): ApplyResult {
     if (!trusted || file == null) return ApplyResult(ApplyOutcome.NOT_INITIALIZED, version)
-    if (version != expected) return ApplyResult(ApplyOutcome.CONFLICT, version)
+    if (healthVersion != expected) return ApplyResult(ApplyOutcome.CONFLICT, version)
     if (!canBump()) return ApplyResult(ApplyOutcome.WRITE_FAILED, version)
     require(ids.all { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }) { "非法健康回执 ID" }
     val receipts = healthReceipts() + ids

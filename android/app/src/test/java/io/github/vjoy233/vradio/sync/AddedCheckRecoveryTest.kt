@@ -146,12 +146,54 @@ class AddedCheckRecoveryTest {
     assertEquals(1, run(dir, lib).completed); assertEquals(1, count(lib))
   }
 
-  @Test fun CAS并发写入不得确认旧结果() = runBlocking {
+  @Test fun 非健康写入不作废探测且提交保留最新值() = runBlocking {
     val dir = tmp.newFolder(); publish(dir, "甲"); val lib = library(dir)
-    assertEquals(1, run(dir, lib, during = { Store.set(C.K_THEME, "light") }).remaining)
-    assertTrue(Store.healthReceipts().isEmpty()); assertTrue(lib.healthMarks.isEmpty())
-    assertEquals("light", Store.get(C.K_THEME))
+    val values = mapOf(C.K_THEME to "light", C.K_VOL to "42", C.K_SONGS to "{}", C.K_RECENTS to "[]", C.K_SRCMEM to "{}")
+    assertEquals(1, run(dir, lib, during = { for ((k,v) in values) Store.set(k,v) }).completed)
+    assertEquals(1, count(lib)); assertEquals(1, Store.healthReceipts().size)
+    Store.init(dir)
+    for ((k,v) in values) assertEquals(v, Store.get(k))
+  }
+
+  @Test fun 健康与配置原文ABA仍拒绝旧结果() = runBlocking {
+    for (key in listOf(C.K_HEALTH, C.K_CFG)) {
+      val dir = tmp.newFolder(); publish(dir, "甲"); val lib = library(dir)
+      val old = Store.get(key)
+      assertEquals(1, run(dir, lib, during = {
+        Store.set(key, "{}"); if (old == null) Store.remove(key) else Store.set(key, old)
+      }).remaining)
+      assertTrue(Store.healthReceipts().isEmpty())
+      assertEquals(1, run(dir, lib).completed)
+    }
+  }
+
+  @Test fun 手动和开机共用事务允许换歌但拒绝健康冲突() {
+    for (manual in listOf(false, true)) for (conflict in listOf(false, true)) {
+      val dir = tmp.newFolder(); publish(dir, "甲"); val lib = library(dir)
+      val ownership = HealthOwnership()
+      val owner = if (manual) { ownership.requestManual(); ownership.tryManual()!! } else ownership.tryBackground()!!
+      val snap = HealthTransaction.capture(lib, listOf(lib.stations.first()))!!
+      Store.set(if (conflict) C.K_HEALTH else C.K_SONGS, "{}")
+      val result = if (manual) HealthTransaction.commit(lib, snap, snap.stations.map { it to Probe.DEAD })
+        else ownership.applyBackground(owner) { HealthTransaction.commit(lib, snap, snap.stations.map { it to Probe.DEAD }) }
+      assertEquals(!conflict, result != null)
+      if (manual) ownership.finishManual(owner) else ownership.release(owner)
+    }
+  }
+
+  @Test fun 非空健康导入收尾完成回绑后允许体检() = runBlocking {
+    val dir = tmp.newFolder(); publish(dir, "甲"); val lib = library(dir)
+    val now = System.currentTimeMillis()
+    val marks = """{"旧分类|旧名":{"u":["http://example.org/甲.mp3"],"t":$now,"t0":$now,"n":2,"perm":0},"旧|孤儿":{"u":[],"t":1,"t0":1,"n":1,"perm":0}}"""
+    HealthDomain.beginImport()
+    Store.applyAllChecked(mapOf(C.K_HEALTH to marks))
+    lib.reloadStore(); lib.reload()
+    assertNull(HealthTransaction.capture(lib, lib.stations))
+    HealthDomain.endImport(); lib.reload()
+    assertEquals(setOf("华语音乐|甲"), lib.healthMarks.keys)
+    assertEquals(lib.healthMarks, Health.normalize(Store.get(C.K_HEALTH)))
     assertEquals(1, run(dir, lib).completed)
+    assertEquals(3, count(lib))
   }
 
   @Test fun cfg源变化与reload和rebind分别使在飞结果失效() = runBlocking {

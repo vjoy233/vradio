@@ -525,8 +525,8 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     }
     viewModelScope.launch { delay(5000); checkFreshness() }
     delay(4000)                                                          // 首屏后 4s 静默复查（B-10）
+    if (unmetered()) silentCheck().join()                                // 本次 boot 复测先收尾，不被新增台积压饿死
     withContext(Dispatchers.Main) { resumeAddedChecks() }
-    if (unmetered()) silentCheck()                                       // 仅 WiFi（D10）；移动数据静默跳过
   }
 
   private fun readAsset(name: String): String? = runCatching {
@@ -1198,8 +1198,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     healthProg.value = "正在取消体检…（等在飞探测收尾）"
   }
 
-  private fun silentCheck() {                                             // boot 静默复测（并发 2；不碰状态栏/toast）
-    viewModelScope.launch(Dispatchers.IO) {
+  private fun silentCheck(): Job = viewModelScope.launch(Dispatchers.IO) { // boot 静默复测（并发 2；不碰状态栏/toast）
       val owner = healthOwnership.tryBackground() ?: return@launch
       try {
         val scope = withContext(Dispatchers.Main) {
@@ -1217,7 +1216,6 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         }
       } catch (e: kotlinx.coroutines.CancellationException) { throw e }
       catch (_: Exception) { } finally { healthOwnership.release(owner) }
-    }
   }
 
   private fun resumeAddedChecks() {
@@ -1619,7 +1617,10 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
                 + (if (restoreL) "，含收听统计（已覆盖本机收听统计）" else if (pay.listenStats != null) "，本机收听统计保持不变" else ""))
             } finally {
               try { lib.reloadStore(); lib.reload(); stamp.value++ }
-              finally { HealthDomain.endImport(); resumeAddedChecks() }
+              finally {
+                HealthDomain.endImport()
+                try { lib.reload(); stamp.value++ } finally { resumeAddedChecks() }
+              }
             }
           }
           Imp.M3U -> {                                                    // B4 四桶确认后执行：已知台恢复收藏（N2 语义）+ 新台批量入 my-radio

@@ -191,9 +191,9 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
                 ItemTitle("手动体检", "逐台探测当前列表（含默认隐藏的死台），约几分钟；进行中可取消（已确认的标记保留）")
                 Button(
                   onClick = { if (manualRun) vm.cancelHealth() else vm.manualHealth() },
-                  enabled = !healthBusy || manualRun, modifier = Modifier.fillMaxWidth(),
+                  modifier = Modifier.fillMaxWidth(),
                 ) {
-                  Text(if (manualRun) "取消体检" else if (healthBusy) "体检中…" else "开始体检")   // B3：Web「取消体检」同款按钮翻转（sync.js health()）
+                  Text(if (manualRun) "取消体检" else if (healthBusy) "开始手动体检（后台让位）" else "开始体检")
                 }
                 if (healthProg.isNotEmpty()) Info(healthProg)
                 if (healthResult.isNotEmpty()) Info(healthResult)

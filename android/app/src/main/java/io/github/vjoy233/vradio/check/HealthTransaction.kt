@@ -11,7 +11,7 @@ import io.github.vjoy233.vradio.model.Station
  * Library 及其缓存的提交调用在 Main；纯 JVM 用同一对象测试真实文件事务。 */
 internal object HealthTransaction {
   enum class Probe { OK, DEAD, NET }
-  data class Snapshot(val epoch: Long, val storeVersion: Long, val main: String, val personal: String,
+  data class Snapshot(val epoch: Long, val healthVersion: Long, val main: String, val personal: String,
     val stations: List<Station>)
   data class Result(val counts: IntArray, val revived: Set<String>, val completed: Set<String>)
   private fun copy(s: Station) = s.copy(u = s.u.toMutableList(), dU = s.dU.toList()).also {
@@ -21,11 +21,11 @@ internal object HealthTransaction {
     if (HealthDomain.importing || HealthDomain.publishing || !Store.isTrusted() || !lib.matchesPublishedText()) return null
     val snap = Store.snapshotVersioned()
     if (lib.cfg != CfgCodec.parse(snap.data[C.K_CFG]) || lib.healthMarks != Health.normalize(snap.data[C.K_HEALTH])) return null
-    Snapshot(HealthDomain.epoch, snap.version, lib.mainText, lib.myText, list.map(::copy))
+    Snapshot(HealthDomain.epoch, snap.healthVersion, lib.mainText, lib.myText, list.map(::copy))
   }
   fun commit(lib: Library, snap: Snapshot, results: List<Pair<Station, Probe>>,
     itemIds: Map<String, Set<String>> = emptyMap(), now: Long = System.currentTimeMillis()): Result? = synchronized(HealthDomain.lock) {
-    if (HealthDomain.importing || HealthDomain.publishing || HealthDomain.epoch != snap.epoch || lib.mainText != snap.main || lib.myText != snap.personal || !Store.versionIs(snap.storeVersion)) return null
+    if (HealthDomain.importing || HealthDomain.publishing || HealthDomain.epoch != snap.epoch || lib.mainText != snap.main || lib.myText != snap.personal || !Store.healthVersionIs(snap.healthVersion)) return null
     val receipts = Store.healthReceipts()
     val marks = Health.normalize(Store.get(C.K_HEALTH), now)
     val counts = IntArray(4); val revived = HashSet<String>(); val completed = HashSet<String>()
@@ -49,7 +49,7 @@ internal object HealthTransaction {
     }
     if (counts[0] + counts[1] + counts[2] == 0) return Result(counts, emptySet(), emptySet())
     val raw = Health.toJson(marks)
-    val out = Store.commitHealth(raw, completed, snap.storeVersion)
+    val out = Store.commitHealth(raw, completed, snap.healthVersion)
     if (!out.ok) return null
     lib.acceptHealth(raw)
     Result(counts, revived, completed)

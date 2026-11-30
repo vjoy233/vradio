@@ -434,25 +434,23 @@ class LightUpdateTest {
     assertEquals(true to true, next.stampHashOk())
   }
 
-  @Test fun stamp写失败不回滚并由哈希拒绝旧见证() = runBlocking {
+  @Test fun stamp写失败不提交发布且重启恢复完整前驱() = runBlocking {
     val dir = tmp.newFolder()
     val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     assertNotNull(lu.applyForTest(radioV1))
     val oldStamp = lu.stamp()
+    val oldTasks = io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover().items
     injectRenameFail("stamp.json")
     val newRadio = radioV2 + "新台,http://new/1.mp3\r\n"
     val next = LightUpdate(Gh(FakeHttp(fullMap(radio = newRadio,
       radioAt = "2026-10-11T00:00:00Z", meta = metaV1)), 0), dir)
-    val result = next.applyForTest(radioV2)!!
-    assertFalse(result.stampWritten)
-    assertTrue(lightUpdateMessage(result, false).contains("更新标记写入失败"))
-    assertEquals(newRadio, next.radioText())
+    assertNull(next.applyForTest(radioV2))
+    assertTrue(next.lastFailWhy.contains("尚未提交"))
+    AtomicWriteTestHook.rename = null
+    val restored = next.assets()
+    assertEquals(radioV2, restored.radio)
     assertEquals(oldStamp, next.stamp())
-    val h = next.stampHashOk()
-    assertEquals(false to true, h)
-    val bound = RadioMeta.bound(true, true, next.stampMetaOk(), h.first, h.second)
-    assertFalse(bound)
-    assertTrue(lightUpdateMessage(result, bound).contains("元数据未通过同批见证"))
+    assertEquals(oldTasks, io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover().items)
     assertEquals("2026-10-11T00:00:00Z", next.check(next.stamp()!!))
   }
 
@@ -540,12 +538,15 @@ class LightUpdateTest {
         meta = if (failure == "meta") null else metaV1)
       if (failure == "stamp") injectRenameFail("stamp.json")
       val first = LightUpdate(Gh(FakeHttp(broken), 0), dir)
-      val result = first.applyForTest(radioV1)!!
-      assertTrue(result.retryPending)
-      assertEquals(radioV2, first.radioText())
-      if (failure == "stamp") AtomicWriteTestHook.rename = null
+      val result = first.applyForTest(radioV1)
+      if (failure == "stamp") {
+        assertNull(result); AtomicWriteTestHook.rename = null
+      } else {
+        assertTrue(result!!.retryPending)
+        assertEquals(radioV2, first.radioText())
+      }
       val restarted = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
-      assertEquals("2026-10-10T00:00:00Z", restarted.check("2026-10-10T00:00:00Z"))
+      assertEquals("2026-10-10T00:00:00Z", restarted.check(if (failure == "stamp") "2026-10-01T00:00:00Z" else "2026-10-10T00:00:00Z"))
       val recovered = restarted.applyForTest(radioV2)!!
       assertFalse(recovered.retryPending)
       assertEquals(logosV2, restarted.logosText())
@@ -555,18 +556,15 @@ class LightUpdateTest {
     }
   }
 
-  @Test fun 旧stamp恰好匹配时按见证而非写入结果显示绑定() = runBlocking {
+  @Test fun 相同内容stamp失败也不能借旧代际提交新任务() = runBlocking {
     val dir = tmp.newFolder()
     val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     lu.applyForTest(radioV1)!!
+    val old = io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover()
     injectRenameFail("stamp.json")
-    val r = lu.applyForTest(radioV2)!!
-    assertFalse(r.stampWritten)
-    val h = lu.stampHashOk()
-    val bound = RadioMeta.bound(true, true, lu.stampMetaOk(), h.first, h.second)
-    assertTrue(bound)
-    assertTrue(lightUpdateMessage(r, bound).contains("元数据同批见证通过"))
-    assertTrue(r.retryPending)
+    assertNull(lu.applyForTest(radioV2))
+    AtomicWriteTestHook.rename = null
+    assertEquals(old, io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover())
   }
 
   @Test fun 端内同步屏障跨重启禁止旧轻更新覆盖() = runBlocking {
@@ -581,7 +579,7 @@ class LightUpdateTest {
       val before = java.io.File(dir, "radio.txt").readText()
       val next = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
       assertNull(next.check("2026-10-10T00:00:00Z"))
-      assertTrue(next.lastFailWhy.contains("端内同步未完成"))
+      assertTrue(next.lastFailWhy.contains("端内同步未完成") || next.lastFailWhy.contains("发布恢复失败"))
       assertNull(next.applyForTest(before))
       assertEquals(before, java.io.File(dir, "radio.txt").readText())
       SyncBarrier.finish(dir)

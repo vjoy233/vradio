@@ -69,6 +69,7 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
 
   /** 主流程。curText = 当前生效 radio.txt 全文（assets 或 filesDir 副本，AppVm 装配后传入）。 */
   suspend fun run(curText: String, log: (String) -> Unit = {}): SyncResult = SyncBarrier.mutex.withLock {
+    AddedCheckRecovery(filesDir).recover()
     // 调用方可能在等待锁前取得旧快照；锁内优先读取当前 filesDir 主库。
     val current = File(filesDir, "radio.txt").let { if (it.isFile) it.readText() else curText }
     runLocked(current, log)
@@ -131,6 +132,8 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
       throw AddedCheckLimitException(SyncBarrier.active(filesDir))
     }
     val mergedText = merged.joinToString("\r\n") + "\r\n"
+    val recovery = AddedCheckRecovery(filesDir)
+    val prepared = recovery.prepare(mergedText, cnAdded)
     // 写主库前立持久屏障；中断后轻更新不得用旧 pending 或旧 stamp 覆盖端内数据。
     HealthScopeWarning.markLocked(filesDir)
     SyncBarrier.begin(filesDir)
@@ -139,7 +142,7 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     // 列表来回跳；commitIso=当前时刻 = 本地内容不旧于仓库任何既有提交，repo 出更新提交前 D7 保持安静。
     // 已知边界留档（审计 P3）：设备时钟前跳（手动调未来时间）后 stamp 会掩蔽 D7 直到真实时间追上
     // （判新只错在「无更新」方向，无数据损坏）；radio 与 stamp 两步原子写之间被杀 → stamp 留旧值 →
-    // 中断后持久屏障会阻止 D7 覆盖，须重新执行端内同步
+    // 新协议中断后由 prepare 日志回退前驱；旧版无日志的屏障仍要求重新执行端内同步
     // AIbot P1-4 混态拦截：端内同步产出的 radio.txt 不带 radio-meta（Android 不生成 meta）——旧 meta 若
     // 留存即「新库配旧 meta」，发现页「最近新增」会指错台；删旧件 + stamp.meta=false（RadioMeta.bound
     // 据此把该分组置空，不猜）。AIbot 三轮 P1：radioHash 同随写入（与 LightUpdate.apply 同一 stamp 形态；
@@ -171,6 +174,7 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     }
     // 全部资产写入结束后废弃旧轻更新重试意图，最后移除屏障。
     SyncBarrier.finish(filesDir)
+    recovery.commit(prepared)
     val delta = after - before
     val diffTxt = if (addedNames.isNotEmpty() || removedNames.isNotEmpty()) "；新增 ${addedNames.size}、消失 ${removedNames.size}" else ""
     log("完成：共 $after 台（${if (delta >= 0) "+" else ""}$delta$diffTxt）")

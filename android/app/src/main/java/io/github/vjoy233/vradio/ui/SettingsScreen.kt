@@ -89,6 +89,7 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
   val healthBusy by vm.healthBusy.collectAsState()
   val healthProg by vm.healthProg.collectAsState()
   val healthResult by vm.healthResult.collectAsState()
+  val addedCheckMsg by vm.addedCheckMsg.collectAsState()
   val manualRun by vm.manualRun.collectAsState()
   val updateBusy by vm.updateBusy.collectAsState()
   val updateMsg by vm.updateMsg.collectAsState()
@@ -196,6 +197,7 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
                 }
                 if (healthProg.isNotEmpty()) Info(healthProg)
                 if (healthResult.isNotEmpty()) Info(healthResult)
+                if (addedCheckMsg.isNotEmpty()) Info(addedCheckMsg)
                 lightUnknown?.let { token ->
                   ItemTitle("旧轻更新状态未知", "端内同步接管了未完成的轻更新；相关文件状态可能未知。请检查本地数据，确认只清除提示，不代表恢复。")
                   OutlinedButton(onClick = { confirmUnknown = token }, modifier = Modifier.fillMaxWidth()) { Text("检查后清除告警") }

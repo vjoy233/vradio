@@ -19,6 +19,11 @@ import io.github.vjoy233.vradio.MainActivity
 import io.github.vjoy233.vradio.Prefs
 import io.github.vjoy233.vradio.check.CheckStream
 import io.github.vjoy233.vradio.check.Health
+import io.github.vjoy233.vradio.check.HealthTransaction
+import io.github.vjoy233.vradio.check.HealthTransaction.Probe
+import io.github.vjoy233.vradio.data.HealthDomain
+import io.github.vjoy233.vradio.sync.AddedCheckRecovery
+import io.github.vjoy233.vradio.sync.AddedCheckRunner
 import io.github.vjoy233.vradio.check.toDiagnostic
 import io.github.vjoy233.vradio.consts.C
 import io.github.vjoy233.vradio.data.Backup
@@ -81,6 +86,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
@@ -216,6 +222,9 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
 
   /* ---------- 进行态/结果文案 ---------- */
   val healthBusy = MutableStateFlow(false); val healthProg = MutableStateFlow(""); val healthResult = MutableStateFlow("")
+  val addedCheckMsg = MutableStateFlow("")
+  private var addedCheckJob: Job? = null
+  private val addedCheckWake = Channel<Unit>(Channel.CONFLATED)
   private val healthOwnership = HealthOwnership { healthBusy.value = it }
   val updateBusy = MutableStateFlow(false); val updateMsg = MutableStateFlow("")
   val lightUnknown = MutableStateFlow<String?>(null)
@@ -248,7 +257,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     while (healthBusy.value || syncBusy.value || updateBusy.value || PlayerHolder.ui.value.st == PState.PLAYING || PlayerHolder.ui.value.st == PState.CONNECTING) delay(5000)
     val p = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)); freshnessPref.value = p
     val now = System.currentTimeMillis()
-    val fact = Freshness.fact(ctx.filesDir)
+    val fact = withContext(Dispatchers.IO) {
+      io.github.vjoy233.vradio.sync.SyncBarrier.mutex.withLock {
+        runCatching { AddedCheckRecovery(ctx.filesDir).recover(); Freshness.fact(ctx.filesDir) }.getOrNull()
+      }
+    }
     val state = Freshness.state(p, fact?.refreshedAt, fact?.provenance, now)
     if (state.prompt) {
       freshnessAge.value = state.age; saveFreshness(p.copy(lastPromptAt = now)); freshnessPrompt.value = true
@@ -477,18 +490,22 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     assetsStamp = readAsset("data-stamp.txt")?.trim() ?: ""
     val aRadio = readAsset("radio.txt") ?: ""
     val aLogos = readAsset("logos.txt") ?: ""
-    val fRadio = light.radioText()                            // filesDir 副本（AIbot P1-4 绑定判据）
+    val restored = try { light.assets() } catch (e: Exception) {
+      addedCheckMsg.value = "发布恢复失败：${e.message}（证据已保留，暂用内置电台库）"
+      toast(addedCheckMsg.value); LightUpdate.Assets(null, null, null)
+    }
+    val fRadio = restored.radio                            // filesDir 副本（AIbot P1-4 绑定判据）
     val mainTxt = fRadio ?: aRadio                            // 文件读取留 IO
     val myTxt = myRadio.readText()
-    val logosTxt = light.logosText() ?: aLogos
-    val fMeta = light.metaText()
+    val logosTxt = restored.logos ?: aLogos
+    val fMeta = restored.meta
     runCatching { quality.load() }                            // B2 质量侧车（坏文件按空库恢复）
     val parsedMeta = RadioMeta.parse(fMeta ?: readAsset("radio-meta.json"))
     radioMeta.value = parsedMeta ?: RadioMeta.EMPTY
     // AIbot P1-4 混态拦截：meta 与当前 radio 资产须同批（filesDir/assets 来源配对 + stamp.meta 见证 +
     // 三轮 P1 内容哈希核对——新 radio 配残留旧 stamp 时哈希对不上）→ 不绑定则发现页「最近新增」置空（不猜）
-    val hashW = light.stampHashOk()
-    metaBound = RadioMeta.bound(fRadio != null, fMeta != null, light.stampMetaOk(), hashW.first, hashW.second)
+    val hashW = restored.hashes
+    metaBound = RadioMeta.bound(fRadio != null, fMeta != null, restored.stampMeta, hashW.first, hashW.second)
     metadataUnbound.value = metadataUnavailable(parsedMeta != null, metaBound)
     withContext(Dispatchers.Main) {                           // Library 装配收敛主线程（审计 P2：非线程安全集合与渲染读侧单线程化）
       lib.mainText = mainTxt
@@ -508,6 +525,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     }
     viewModelScope.launch { delay(5000); checkFreshness() }
     delay(4000)                                                          // 首屏后 4s 静默复查（B-10）
+    withContext(Dispatchers.Main) { resumeAddedChecks() }
     if (unmetered()) silentCheck()                                       // 仅 WiFi（D10）；移动数据静默跳过
   }
 
@@ -1099,53 +1117,22 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
      （Library/HashMap 非线程安全）。网络层整体故障（全部失败且样本量够）不落标记——
      移动网络抖动不该把整库标死（Web 无此问题：探活走本机后端恒可达）。 */
 
-  private enum class Probe { OK, DEAD, NET }   // AIbot P1-4：NET=探测请求自身失败（sync.js:23 口径——请求失败不落标，
-                                               // 与「台真的死」分开；防中途断网把整片台 n+1 误升停运档）
-
-  private suspend fun probe(s: Station, qTrigger: String): Probe {
-    var allNet = true                       // 全部源都「网络失败」→ 本台无判定依据
-    // G P3：s.u 与主线程 applyCfg/reapplyCfg 的 addAll 并发遍历可 CME——快照失败按无判据跳过（不落标，安全方向）
-    // B1：禁用源不测（体检口径=播放口径）；按人工有效序取前 4（用户优先序先测）。全禁台 us 空 → 无判据 NET
-    val us = runCatching { s.effOrder().map { s.u[it] }.take(4) }.getOrNull() ?: return Probe.NET
-    for (u in us) {
-      val v = try { checker.check(u, C.CHECK_WINDOW_MS) }
-        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { return Probe.NET }
-      // B2：体检通道产 diagnostic 样本（trigger=manual|boot|sync；自动体检绝不产 playback）；写失败只丢样本
-      runCatching { quality.recordDiagnostic(s.u0, v.toDiagnostic(u), qTrigger) }
-      if (v.ok) return Probe.OK
-      if (v.code != CheckStream.Verdict.Code.NETWORK) allNet = false // code 是程序分支唯一依据（B1：不按 why 文案反推）
-    }
-    return if (allNet) Probe.NET else Probe.DEAD
-  }
+  private suspend fun probe(s: Station, qTrigger: String): Probe = io.github.vjoy233.vradio.check.probeHealth(s,
+    check = { checker.check(it, C.CHECK_WINDOW_MS) },
+    record = { u, verdict -> quality.recordDiagnostic(s.u0, verdict.toDiagnostic(u), qTrigger) })
 
   private suspend fun probeAll(list: List<Station>, conc: Int, qTrigger: String, stop: () -> Boolean,
                                onProg: (Int, Int) -> Unit): List<Pair<Station, Probe>> {
     return runHealthWorkers(list, conc, stop, onProg) { probe(it, qTrigger) }
   }
 
-  /** 主线程统一套用分档生命周期并计数（0=ok 1=疑似 2=停运 3=网络失败跳过——不落标不计数） */
-  private fun applyMarks(res: List<Pair<Station, Probe>>): IntArray {
-    val c = IntArray(4)
-    val marks = lib.healthMarks
-    for ((s, p) in res) when (p) {
-      Probe.OK -> {
-        // B3-C：dead→alive 转移才记「最近恢复」（marks 原含 key = 复活；无标记台探活成功不算恢复，不猜）
-        if (runCatching { marks.containsKey(s.key) }.getOrDefault(false)) runCatching { noteRecoveredIfRevived(s.key) }
-        runCatching { Health.onAlive(marks, s.key) }; c[0]++
-      }
-      Probe.DEAD -> {
-        runCatching { Health.onDead(marks, s.key, s.u.take(6), System.currentTimeMillis()) }
-        if (marks[s.key]?.perm == 1) c[2]++ else c[1]++
-      }
-      Probe.NET -> c[3]++
-    }
-    return c
-  }
-
-  private suspend fun persistHealth() {                                  // 落盘走 IO、内存态套用回主线程（调用方上下文不定，此处自归位）
-    withContext(Dispatchers.IO) { runCatching { lib.saveHealth() } }
-    withContext(Dispatchers.Main) { runCatching { lib.applyHealthToStations() }; stamp.value++ }
+  /** 持久化成功才换 Library 缓存和显示复活；失败明确告知，待办不确认。 */
+  private fun commitHealth(snap: HealthTransaction.Snapshot, res: List<Pair<Station, Probe>>,
+    ids: Map<String, Set<String>> = emptyMap()): HealthTransaction.Result? {
+    val result = HealthTransaction.commit(lib, snap, res, ids) ?: return null
+    result.revived.forEach { noteRecoveredIfRevived(it) }
+    stamp.value++
+    return result
   }
 
   @androidx.annotation.MainThread
@@ -1175,12 +1162,15 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         }
         if (healthAbort.get()) { healthResult.value = "体检已取消"; toast(healthResult.value); return@launch }
         healthResult.value = ""
-        val list = runCatching { lib.visible(true, playKey(), connKey()) }.getOrDefault(emptyList())   // 连默认隐藏的死台一起复查
+        val snapshot = HealthTransaction.capture(lib, lib.visible(true, playKey(), connKey()))
+          ?: run { healthResult.value = "体检未开始：健康数据正在变更，请稍后重试"; return@launch }
+        val list = snapshot.stations   // 连默认隐藏的死台一起复查
         healthProg.value = "体检中 0/${list.size}"
         quality.keepHint = runCatching { qualityKeepSnapshot() }.getOrDefault(quality.keepHint)   // trim 保护集随体检通道刷新
         val res = probeAll(list, 5, "manual", { healthAbort.get() }) { d, t -> if (!healthAbort.get()) healthProg.value = "体检中 $d/$t" }
         if (healthAbort.get()) {                                          // B3 取消：已探完的结果照常落标（sync.js 取消也走收尾 saveHealth——「已确认的标记已保留」）
-          applyMarks(res); persistHealth()
+          val saved = commitHealth(snapshot, res)
+          if (saved == null) { healthResult.value = "体检已取消：数据已变化或写入失败，未提交本轮结果"; toast(healthResult.value); return@launch }
           healthResult.value = "体检已取消：完成 ${res.size}/${list.size}（已确认的标记已保留）"
           toast(healthResult.value); return@launch
         }
@@ -1188,14 +1178,15 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
           healthResult.value = "体检未完成：全部探测失败（疑似网络不可用），未标记任何电台"
           toast(healthResult.value); return@launch
         }
-        val c = applyMarks(res)
-        persistHealth()
+        val c = commitHealth(snapshot, res)?.counts ?: run {
+          healthResult.value = "体检未提交：数据已变化或写入失败，请重试"; toast(healthResult.value); return@launch
+        }
         healthResult.value = "体检完成：正常 ${c[0]} · 疑似不可达 ${c[1]} · 已停运 ${c[2]}" +
           (if (c[3] > 0) " · 网络失败跳过 ${c[3]}（不落标记）" else "")
         toast(healthResult.value)
       } catch (e: kotlinx.coroutines.CancellationException) { throw e }
       catch (e: Exception) { healthResult.value = "体检异常：${e.message ?: e.toString()}" }
-      finally { manualRun.value = false; healthAbort.set(false); healthOwnership.finishManual(owner) }
+      finally { manualRun.value = false; healthAbort.set(false); healthOwnership.finishManual(owner); resumeAddedChecks() }
     }
   }
 
@@ -1218,37 +1209,63 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
           }.getOrNull()
         } ?: return@launch
         if (scope.isEmpty()) return@launch
-        val res = probeAll(scope, 2, "boot", { !healthOwnership.backgroundIsValid(owner) }) { _, _ -> }
-        if (manualRun.value) return@launch                                // 让位手动：已测结果由手动收尾统一落
-        if (res.size >= 5 && res.all { it.second == Probe.NET }) return@launch
-        val applied = withContext(Dispatchers.Main) {
-          healthOwnership.applyBackground(owner) { applyMarks(res); true } ?: false
+        val snapshot = withContext(Dispatchers.Main) { HealthTransaction.capture(lib, scope) } ?: return@launch
+        val res = probeAll(snapshot.stations, 2, "boot", { !healthOwnership.backgroundIsValid(owner) }) { _, _ -> }
+        if (manualRun.value) return@launch
+        withContext(Dispatchers.Main) {
+          healthOwnership.applyBackground(owner) { commitHealth(snapshot, res) }
         }
-        if (!applied) return@launch
-        persistHealth()
       } catch (e: kotlinx.coroutines.CancellationException) { throw e }
       catch (_: Exception) { } finally { healthOwnership.release(owner) }
     }
   }
 
-  private fun incCheck(names: List<String>) {                             // 同步后增量体检（D4）：diff 新增国内台
-    viewModelScope.launch(Dispatchers.IO) {
-      val owner = healthOwnership.tryBackground() ?: return@launch
-      try {
-        val set = names.toHashSet()
-        val list = withContext(Dispatchers.Main) {
-          runCatching { lib.stations.filter { set.contains(it.n) && !it.hidden } }.getOrDefault(emptyList())
+  private fun resumeAddedChecks() {
+    if (addedCheckJob?.isActive == true) { addedCheckWake.trySend(Unit); return }
+    addedCheckJob = viewModelScope.launch {
+      var owner: Any? = null
+      fun valid() = owner?.let { healthOwnership.backgroundIsValid(it) } == true &&
+        !syncBusy.value && !updateBusy.value && !HealthDomain.importing
+      val runner = AddedCheckRunner(AddedCheckRecovery(ctx.filesDir),
+        capture = { items -> withContext(Dispatchers.Main) {
+          if (!valid()) null else AddedCheckRunner.capture(lib, items)
+        } },
+        probe = { list -> probeAll(list, 2, "sync", { !valid() }) { _, _ -> } },
+        commit = { snapshot, results, ids -> withContext(Dispatchers.Main) {
+          val token = owner
+          token != null && healthOwnership.applyBackground(token) { commitHealth(snapshot, results, ids) != null } == true
+        } }, valid = ::valid)
+      var backoff = 60_000L
+      var lastError = ""
+      while (true) {
+        var remaining: Int? = null
+        try {
+          remaining = withContext(Dispatchers.IO) { runner.pendingCount() }
+          if (remaining == 0) addedCheckMsg.value = ""
+          val allowed = policy.state() == NetworkPolicy.State.WIFI ||
+            (policy.state() == NetworkPolicy.State.CELLULAR && policy.allow(NetworkPolicy.Op.FULL_CHECK, netRules()).ok)
+          if (remaining != 0 && booted && !syncBusy.value && !updateBusy.value && !HealthDomain.importing && allowed) {
+            owner = healthOwnership.tryBackground()
+            if (owner != null) {
+              val result = withContext(Dispatchers.IO) { runner.runOnce() }
+              remaining = result.remaining
+              if (result.completed > 0) { backoff = 60_000; lastError = "" }
+              addedCheckMsg.value = if (result.remaining == 0) "" else "新增台体检待完成 ${result.remaining} 项（未匹配、隐藏、全禁或网络失败会保留重试）"
+            }
+          } else if (remaining != 0) addedCheckMsg.value = "新增台体检待完成 $remaining 项，将在网络策略允许且空闲时恢复"
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+          val msg = "新增台体检恢复失败：${e.message}（任务和原始证据已保留）"
+          addedCheckMsg.value = msg
+          if (msg != lastError) { toast(msg); lastError = msg }
+        } finally { healthOwnership.release(owner); owner = null }
+        if (remaining == 0) {
+          if (addedCheckWake.tryReceive().isSuccess) continue
+          break
         }
-        if (list.isEmpty()) return@launch
-        toast("后台体检新增电台 ${list.size} 台…")
-        val res = probeAll(list, 2, "sync", { !healthOwnership.backgroundIsValid(owner) }) { _, _ -> }
-        if (manualRun.value) return@launch
-        if (res.size >= 5 && res.all { it.second == Probe.NET }) return@launch
-        val c = withContext(Dispatchers.Main) { healthOwnership.applyBackground(owner) { applyMarks(res) } } ?: return@launch
-        persistHealth()
-        toast("新增 ${list.size} 台体检完成，${c[1] + c[2]} 台无效已隐藏")
-      } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-      catch (_: Exception) { } finally { healthOwnership.release(owner) }
+        kotlinx.coroutines.withTimeoutOrNull(backoff) { addedCheckWake.receive() }
+        backoff = minOf(backoff * 2, 30 * 60_000L)
+      }
     }
   }
 
@@ -1267,6 +1284,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   private fun runCheckUpdate() {                                          // 门后执行体（直跑或确认后续跑，唯一调 light.check/apply 的路径）
     viewModelScope.launch { healthScopeUi.resetAndRefresh() }
     viewModelScope.launch {
+      if (!booted) { updateMsg.value = "电台库正在恢复，请稍后重试"; return@launch }
       if (updateBusy.value) return@launch
       if (syncBusy.value) { updateMsg.value = "同步进行中，等同步完成后再检查更新（两通道写同一份 filesDir 数据，并发会互相覆盖）"; return@launch }   // 审计 P2：互锁
       updateBusy.value = true; updateMsg.value = "检查更新中…"
@@ -1285,22 +1303,21 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         val res = withContext(Dispatchers.IO) { runCatching { light.apply(lib.mainText) }.getOrNull() }
         refreshHealthScopeWarning()
         if (res == null) { updateMsg.value = "更新未完成：${light.lastFailWhy.ifEmpty { "发生异常，请检查本地数据" }}"; return@launch }
-        val texts = withContext(Dispatchers.IO) { light.radioText() to light.logosText() }
-        texts.first?.let { lib.mainText = it }
-        texts.second?.let { runCatching { logos.loadBuiltins(it) } }
-        val nfMeta = light.metaText()
+        val texts = withContext(Dispatchers.IO) { light.assets() }
+        texts.radio?.let { lib.mainText = it }
+        texts.logos?.let { runCatching { logos.loadBuiltins(it) } }
+        val nfMeta = texts.meta
         radioMeta.value = withContext(Dispatchers.IO) { RadioMeta.parse(nfMeta) ?: RadioMeta.EMPTY }   // B2 meta 随更新收口（缺件空对象；混态已被 apply 删件拦截）
-        val hW = light.stampHashOk()   // AIbot 三轮 P1：apply 后即时核对（radio/meta 内容哈希 vs stamp 见证）
-        metaBound = RadioMeta.bound(true, nfMeta != null, light.stampMetaOk(), hW.first, hW.second)   // AIbot P1-4：更新后重算绑定（apply 已写 stamp 见证）
+        val hW = texts.hashes   // AIbot 三轮 P1：apply 后即时核对（radio/meta 内容哈希 vs stamp 见证）
+        metaBound = RadioMeta.bound(true, nfMeta != null, texts.stampMeta, hW.first, hW.second)   // AIbot P1-4：更新后重算绑定（apply 已写 stamp 见证）
         metadataUnbound.value = metadataUnavailable(RadioMeta.parse(nfMeta) != null, metaBound)
         lib.reload(); stamp.value++
         primeAll()
         updateMsg.value = lightUpdateMessage(res, metaBound)
         toast(updateMsg.value)
         pointGone(before)                                                 // 收藏台消失点名（removed ∩ 收藏）
-        if (res.addedCheck.isNotEmpty()) { delay(800); incCheck(res.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4 增量体检（审计 P2）：D7 是主更新通道且安卓无首启基线——缺此调用 D7 新增国内台永远零体检（Web 唯一同步路径必跑 incHealth）
       } catch (e: Exception) { updateMsg.value = "检查更新失败：${e.message ?: "网络错误"}" }
-      finally { refreshHealthScopeWarning(); updateBusy.value = false }
+      finally { refreshHealthScopeWarning(); updateBusy.value = false; resumeAddedChecks() }
     }
   }
 
@@ -1320,6 +1337,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   private fun runFullSync() {
     viewModelScope.launch { healthScopeUi.resetAndRefresh() }
     viewModelScope.launch {
+      if (!booted) { syncMsg.value = "电台库正在恢复，请稍后重试"; return@launch }
       if (syncBusy.value) return@launch
       if (updateBusy.value) { syncMsg.value = "数据更新进行中，稍后再同步"; return@launch }   // 审计 P2：互锁（与 checkUpdate 对称）
       if (!charging()) {                                                 // E13 电量前置（充电中跳过；<5% 拒 / <20% 警告放行）
@@ -1339,13 +1357,13 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         if (!d.ok) {
           syncMsg.value = syncAbortedMessage(d.oldBarrier); toast(syncMsg.value); return@launch
         }
-        val texts = withContext(Dispatchers.IO) { light.radioText() to light.logosText() }
-        texts.first?.let { lib.mainText = it }
-        texts.second?.let { runCatching { logos.loadBuiltins(it) } }
-        val nfMeta = light.metaText()
+        val texts = withContext(Dispatchers.IO) { light.assets() }
+        texts.radio?.let { lib.mainText = it }
+        texts.logos?.let { runCatching { logos.loadBuiltins(it) } }
+        val nfMeta = texts.meta
         radioMeta.value = RadioMeta.parse(nfMeta) ?: RadioMeta.EMPTY
-        val hW = light.stampHashOk()
-        metaBound = RadioMeta.bound(true, nfMeta != null, light.stampMetaOk(), hW.first, hW.second)
+        val hW = texts.hashes
+        metaBound = RadioMeta.bound(true, nfMeta != null, texts.stampMeta, hW.first, hW.second)
         metadataUnbound.value = metadataUnavailable(RadioMeta.parse(nfMeta) != null, metaBound)
         lib.reload(); stamp.value++
         primeAll()
@@ -1354,12 +1372,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
           (if (d.euKept != null) "欧美已更新" else "欧美未更新，保留旧数据")
         toast(syncMsg.value)
         pointGone(before)
-        if (d.addedCheck.isNotEmpty()) { delay(800); incCheck(d.addedCheck.take(C.ADDED_CHECK_CAP)) }   // D4
       } catch (e: Exception) {
         syncMsg.value = syncFailureMessage(e, io.github.vjoy233.vradio.sync.SyncBarrier.state(ctx.filesDir))
         toast(syncMsg.value)
       }
-      finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry(); refreshHealthScopeWarning() } finally { syncBusy.value = false } } }
+      finally { finishSyncState({ refreshLightUnknown() }) { try { refreshLogoRetry(); refreshHealthScopeWarning() } finally { syncBusy.value = false; resumeAddedChecks() } } }
     }
   }
 
@@ -1544,60 +1561,66 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
       try {
         when (p.first) {
           Imp.BACKUP -> {
-            val pay = p.second as Backup.ImportPayload
-            // 三阶段纪律（B4，§13.2）：提交前快照四件（Store + my-radio + 旧质量 + 旧收听统计 sidecar），任一步
-            // 失败整体回滚——AIbot P1-1：v3 sidecar 经 QualityStore/ListenSidecar 事务式覆盖真正落盘
-            // AIbot 三轮 P1-3：sidecar 恢复是明确可选项——仅当用户在确认框勾选（impSidecar）才传 sidecar 数据，
-            // 未勾选 = 保留本机 sidecar（快照也不必留）；applyStore/rollbackStore 升级为可感知落盘失败（三轮 P1-2）
-            val restoreQ = pay.quality != null && sidecarChoice
-            val restoreL = pay.listenStats != null && sidecarChoice
-            val storeSnap = Store.snapshotVersioned()
-            val snap = storeSnap.data
-            val qSnap = if (restoreQ) quality.capture() else null
-            val qData = if (restoreQ) pay.quality!!.optJSONObject("data") else null
-            val lsSnap = if (restoreL) listenSidecar.load() else null   // 旧收听统计快照（磁盘态；回滚经同通道回写）
-            val lsData = if (restoreL) pay.listenStats!!.optJSONObject("data") else null
-            var importStoreVersion = storeSnap.version
-            var importStoreConflict = false
-            val err = withContext(Dispatchers.IO) {
-              fun lsApply(): Boolean {                                   // days → 白名单解码 + trim → 快照覆盖落盘（save 回执可判定）
-                val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
-                return listenSidecar.save(ListenStats.trim(st))
+            if (!HealthDomain.beginImport()) { toast("已有导入进行中，请稍后重试"); return@launch }
+            try {
+              val pay = p.second as Backup.ImportPayload
+              // 三阶段纪律（B4，§13.2）：提交前快照四件（Store + my-radio + 旧质量 + 旧收听统计 sidecar），任一步
+              // 失败整体回滚——AIbot P1-1：v3 sidecar 经 QualityStore/ListenSidecar 事务式覆盖真正落盘
+              // AIbot 三轮 P1-3：sidecar 恢复是明确可选项——仅当用户在确认框勾选（impSidecar）才传 sidecar 数据，
+              // 未勾选 = 保留本机 sidecar（快照也不必留）；applyStore/rollbackStore 升级为可感知落盘失败（三轮 P1-2）
+              val restoreQ = pay.quality != null && sidecarChoice
+              val restoreL = pay.listenStats != null && sidecarChoice
+              val storeSnap = Store.snapshotVersioned()
+              val snap = storeSnap.data
+              val qSnap = if (restoreQ) quality.capture() else null
+              val qData = if (restoreQ) pay.quality!!.optJSONObject("data") else null
+              val lsSnap = if (restoreL) listenSidecar.load() else null   // 旧收听统计快照（磁盘态；回滚经同通道回写）
+              val lsData = if (restoreL) pay.listenStats!!.optJSONObject("data") else null
+              var importStoreVersion = storeSnap.version
+              var importStoreConflict = false
+              val err = withContext(Dispatchers.IO) {
+                fun lsApply(): Boolean {                                   // days → 白名单解码 + trim → 快照覆盖落盘（save 回执可判定）
+                  val st = ListenStatsCodec.parse(JSONObject().put("v", 1).put("days", lsData).toString())
+                  return listenSidecar.save(ListenStats.trim(st))
+                }
+                myRadio.withImportSnapshot(pay.my) { myOld ->
+                val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
+                  applyStore = { Store.applyAllCheckedIfVersion(pay.data, storeSnap.version).let { r -> if (r.ok) { importStoreVersion = r.version; true } else { importStoreConflict = r.outcome == Store.ApplyOutcome.CONFLICT; false } } },
+                  rollbackStore = { Store.restoreIfVersion(snap, importStoreVersion) },
+                  applyMy = { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },
+                  rollbackMy = { myOld == null || runCatching { myRadio.restoreImport(myOld); true }.getOrDefault(false) },
+                  applyQuality = { qData == null || quality.replaceImport(qData) },
+                  rollbackQuality = { qSnap == null || quality.restore(qSnap) },
+                  applyListenStats = { lsData == null || lsApply() },
+                  rollbackListenStats = { lsSnap == null || listenSidecar.save(lsSnap) },
+                  storeConflict = { importStoreConflict },
+                ), lsData)
+                lib.myText = myRadio.readText()
+                e
+                }
               }
-              myRadio.withImportSnapshot(pay.my) { myOld ->
-              val e = Backup.commitImport(pay.data, pay.my, qData, Backup.ImportIO(
-                applyStore = { Store.applyAllCheckedIfVersion(pay.data, storeSnap.version).let { r -> if (r.ok) { importStoreVersion = r.version; true } else { importStoreConflict = r.outcome == Store.ApplyOutcome.CONFLICT; false } } },
-                rollbackStore = { Store.restoreIfVersion(snap, importStoreVersion) },
-                applyMy = { pay.my == null || runCatching { myRadio.replace(pay.my!!.joinToString("\n")) }.getOrDefault(false) },
-                rollbackMy = { myOld == null || runCatching { myRadio.restoreImport(myOld); true }.getOrDefault(false) },
-                applyQuality = { qData == null || quality.replaceImport(qData) },
-                rollbackQuality = { qSnap == null || quality.restore(qSnap) },
-                applyListenStats = { lsData == null || lsApply() },
-                rollbackListenStats = { lsSnap == null || listenSidecar.save(lsSnap) },
-                storeConflict = { importStoreConflict },
-              ), lsData)
-              lib.myText = myRadio.readText()
-              e
-              }
+              if (err != null) { toast("导入失败：$err" + if (err.startsWith("个人电台快照读取失败：")) "；未执行导入写入" else ""); return@launch }
+              // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
+              // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
+              freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))
+              freshnessPrompt.value = false
+              lib.reloadStore()                                             // 收藏/最近/健康标记/cfg 内存重载
+              lib.reload()                                                  // 主列表/my 层重装配 + 回绑
+              quality.keepHint = runCatching { qualityKeepSnapshot() }.getOrDefault(quality.keepHint)   // B2：收藏整体替换后保护集重算
+              PlayerHolder.reloadMems()                                     // volperst/srcmem2/vol 重载（public 化入口）
+              if (restoreL && FeatureFlags.LISTEN_STATS) runCatching {     // 统计内存账对齐导入态：从磁盘重建 tracker（否则旧账
+                listenTracker = ListenTracker.restore(SystemClock::elapsedRealtime, System::currentTimeMillis, listenSidecar)
+              }                                                             // 下次 flush 会整体回写冲掉导入数据；开关关=不建不消费）
+              refreshUi3()
+              stamp.value++; primeAll()
+              updateShortcuts()                                             // E3：收藏已整体替换，快捷方式重建
+              toast("已恢复完整备份（v${pay.ver}）"
+                + (if (restoreQ) "，含质量 sidecar（已覆盖本机质量数据）" else if (pay.quality != null) "，本机质量数据保持不变" else "")
+                + (if (restoreL) "，含收听统计（已覆盖本机收听统计）" else if (pay.listenStats != null) "，本机收听统计保持不变" else ""))
+            } finally {
+              try { lib.reloadStore(); lib.reload(); stamp.value++ }
+              finally { HealthDomain.endImport(); resumeAddedChecks() }
             }
-            if (err != null) { toast("导入失败：$err" + if (err.startsWith("个人电台快照读取失败：")) "；未执行导入写入" else ""); return@launch }
-            // AIbot P1-2：Store 已被整体替换，三层内存态必须显式刷新——缺一层 = 重启才生效，
-            // 且播放层旧 volperst/srcmem 内存会在下次调音量/换源时整体回写冲掉刚导入的值（数据损坏向）
-            freshnessPref.value = Freshness.parse(Store.get(C.K_SYNC_FRESHNESS))
-            freshnessPrompt.value = false
-            lib.reloadStore()                                             // 收藏/最近/健康标记/cfg 内存重载
-            lib.reload()                                                  // 主列表/my 层重装配 + 回绑
-            quality.keepHint = runCatching { qualityKeepSnapshot() }.getOrDefault(quality.keepHint)   // B2：收藏整体替换后保护集重算
-            PlayerHolder.reloadMems()                                     // volperst/srcmem2/vol 重载（public 化入口）
-            if (restoreL && FeatureFlags.LISTEN_STATS) runCatching {     // 统计内存账对齐导入态：从磁盘重建 tracker（否则旧账
-              listenTracker = ListenTracker.restore(SystemClock::elapsedRealtime, System::currentTimeMillis, listenSidecar)
-            }                                                             // 下次 flush 会整体回写冲掉导入数据；开关关=不建不消费）
-            refreshUi3()
-            stamp.value++; primeAll()
-            updateShortcuts()                                             // E3：收藏已整体替换，快捷方式重建
-            toast("已恢复完整备份（v${pay.ver}）"
-              + (if (restoreQ) "，含质量 sidecar（已覆盖本机质量数据）" else if (pay.quality != null) "，本机质量数据保持不变" else "")
-              + (if (restoreL) "，含收听统计（已覆盖本机收听统计）" else if (pay.listenStats != null) "，本机收听统计保持不变" else ""))
           }
           Imp.M3U -> {                                                    // B4 四桶确认后执行：已知台恢复收藏（N2 语义）+ 新台批量入 my-radio
             val p2 = p.second as PlaylistImp                              // （append 自带查重/清洗/SafeTarget/封顶）

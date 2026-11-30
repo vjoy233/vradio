@@ -17,6 +17,14 @@ import kotlinx.coroutines.sync.withLock
 
 class LightUpdate(private val gh: Gh, private val filesDir: File,
                   private val deleteFile: (File) -> Boolean = { it.delete() }) {
+  private val recovery = AddedCheckRecovery(filesDir)
+  internal suspend fun recover() = SyncBarrier.mutex.withLock { recovery.recover() }
+  data class Assets(val radio: String?, val logos: String?, val meta: String?, val stampMeta: Boolean? = null,
+    val hashes: Pair<Boolean?, Boolean?> = null to null)
+  suspend fun assets(): Assets = SyncBarrier.mutex.withLock {
+    recovery.recover()
+    Assets(radioText(), logosText(), metaText(), stampMetaOk(), stampHashOk())
+  }
 
   enum class LogosStatus { WRITTEN, DOWNLOAD_FAILED, WRITE_FAILED }
   enum class FileState { UNCHANGED, ABSENT, CHANGED_OR_UNKNOWN }
@@ -44,6 +52,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
   private suspend fun checkLocked(localStampIso: String): String? {
     checkedGeneration = null; checkedBase = null
     lastFailWhy = ""
+    try { recovery.recover() } catch (e: Exception) { lastFailWhy = "发布恢复失败：${e.message}"; return null }
     when (SyncBarrier.state(filesDir)) {
       SyncBarrier.Presence.PRESENT -> { lastFailWhy = "端内同步未完成，请重新执行端内同步后再检查轻更新"; return null }
       SyncBarrier.Presence.UNKNOWN -> { lastFailWhy = "无法确认端内同步屏障状态，请检查存储后重试"; return null }
@@ -51,7 +60,8 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     }
     val generation = SyncBarrier.generation.get()
     val latest = latestIso() ?: run { lastFailWhy = "GitHub 不可达（api.github.com，检查网络或稍后再试）"; return null }
-    val eligible = File(filesDir, "light-update.pending").exists() || iso(latest) > iso(localStampIso)
+    val baseline = stamp() ?: localStampIso
+    val eligible = File(filesDir, "light-update.pending").exists() || iso(latest) > iso(baseline)
     checkedGeneration = if (eligible) generation else null
     checkedBase = if (eligible) localStampIso else null
     return if (eligible) latest else null
@@ -59,7 +69,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
 
   /** 下载两文件 → filesDir/radio.txt+logos.txt（tmp+rename）+ 落 stamp（批次提交标记，末位写：
    *  meta=true + radioHash/metaHash 内容哈希双见证，任一写失败即不记 meta 见证并删旧 meta——详见
-   *  apply 内注释）。radio 拿不到/写失败即整体失败，logos 失败保旧，meta 失败尽力删除旧件；stamp 失败不回滚。
+   *  apply 内注释）。logos 失败保旧，meta 失败尽力删除旧件；stamp/发布见证失败不提交，下一次读取恢复前驱。
    *  oldRadioText = 当前生效全文（diff 旧侧）。 */
   suspend fun apply(oldRadioText: String): Result? = SyncBarrier.mutex.withLock {
     if (checkedGeneration == null) { lastFailWhy = "请先检查更新"; null }
@@ -72,6 +82,8 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
 
   private suspend fun applyLocked(oldRadioText: String): Result? {
     lastFailWhy = ""
+    try { recovery.recover() } catch (e: Exception) { lastFailWhy = "发布恢复失败：${e.message}"; return null }
+    val currentRadio = radioText() ?: oldRadioText
     val checked = checkedGeneration
     val base = checkedBase
     checkedGeneration = null
@@ -93,7 +105,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     if (radio == null) { lastFailWhy = "radio.txt 下载失败（网络/限流）"; return null }
     val logos = gh.file(GhRepos.SELF, "logos.txt")
     // diff：keyOf 台名集合（分类|台名）
-    val oldKeys = keySet(oldRadioText); val newKeys = keySet(radio)
+    val oldKeys = keySet(currentRadio); val newKeys = keySet(radio)
     val addedKeys = newKeys - oldKeys; val removedKeys = oldKeys - newKeys
     // addedCheck：新增国内台（欧美两节过滤、行序去重、500 封顶；按台名——增量体检按 s.n 匹配，update-sources 同口径）
     val addedNames = addedKeys.mapTo(HashSet()) { it.substringAfterLast('|') }
@@ -118,6 +130,9 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     // 即便删件/stamp 写失败残留旧值，「新 radio + 旧 stamp」的内容哈希也对不上，RadioMeta.bound 仍判
     // 不绑定（发现页「最近新增」保守置空，不猜），且旧 stamp 使下次 check 重走 apply 自愈。
     // 在任何资产变更前持久化重试意图；进程中断或末位 stamp 写失败也能在同一 commit 重试。
+    val prepared = try { recovery.prepare(radio, addedCheck) } catch (e: Exception) {
+      lastFailWhy = "新增台任务准备失败：${e.message}"; return null
+    }
     if (runCatching { HealthScopeWarning.markLocked(filesDir) }.isFailure) {
       lastFailWhy = "体检范围提示写入失败，未开始发布主库"; return null
     }
@@ -163,6 +178,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     val stampFile = File(filesDir, "stamp.json")
     val stampBefore = runCatching { if (stampFile.isFile) stampFile.readBytes().toList() else null }
     val stampWritten = runCatching { writeTextAtomic(stampFile, stampO.toString()) }.isSuccess
+    if (!stampWritten) { lastFailWhy = "stamp.json 落盘失败，发布尚未提交，下次读取将恢复旧资产"; return null }
     val stampAfter = runCatching { if (stampFile.isFile) stampFile.readBytes().toList() else null }
     val stampState = when {
       stampBefore.isFailure || stampAfter.isFailure -> FileState.CHANGED_OR_UNKNOWN
@@ -173,7 +189,8 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     // 仅所有资产和 stamp 成功后清标；删除失败保守继续重试。
     if (logosStatus == LogosStatus.WRITTEN && metaChanged && stampWritten) runCatching { pending.delete() }
     val retryPending = pending.exists()
-    return Result(commitIso, radio != oldRadioText, logosStatus == LogosStatus.WRITTEN, addedKeys.size, removedKeys.size,
+    try { recovery.commit(prepared) } catch (e: Exception) { lastFailWhy = "发布见证写入失败：${e.message}"; return null }
+    return Result(commitIso, radio != currentRadio, logosStatus == LogosStatus.WRITTEN, addedKeys.size, removedKeys.size,
       addedCheck, metaChanged, metaStatus == MetaStatus.INVALID, logosStatus, logosFileState, metaStatus, cleanup, stampWritten, stampState, retryPending)
   }
 

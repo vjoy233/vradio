@@ -26,15 +26,29 @@ class Library(
 ) {
   var stations: List<Station> = emptyList()
     private set
+  private var persistBindings = true
+  internal fun matchesPublishedText(): Boolean = runCatching {
+    val f = File(filesDir, "radio.txt")
+    when (io.github.vjoy233.vradio.sync.SyncBarrier.probe(f)) {
+      io.github.vjoy233.vradio.sync.SyncBarrier.Presence.ABSENT -> true
+      io.github.vjoy233.vradio.sync.SyncBarrier.Presence.PRESENT -> f.isFile && f.readText() == mainText
+      else -> false
+    }
+  }.getOrDefault(false)
+  fun reloadReadOnly() = synchronized(HealthDomain.lock) {
+    persistBindings = false
+    try { reload() } finally { persistBindings = true }
+  }
 
   private var _cfg = CfgCodec.parse(store.get(C.K_CFG))
   var cfg: Cfg // 赋值即落盘（导入/维护面板入口）
     get() = _cfg
-    set(value) { _cfg = value; store.set(C.K_CFG, CfgCodec.toJson(value)) }
+    set(value) { synchronized(HealthDomain.lock) { HealthDomain.changed(); _cfg = value; store.set(C.K_CFG, CfgCodec.toJson(value)) } }
 
   /* —— 持久态（boot 从 store 容错读 + 旧格式迁移，app.js loadStore 同款）—— */
   var favs: MutableList<FavEntry> = loadFavs(store.get(C.K_FAVS))       // 带 URL 的条目永不回收（休眠待回绑）
   var recents: MutableList<RecentEntry> = loadRecents(store.get(C.K_RECENTS)) // 最近在前、≤20；队首即「上次收听」
+  private var healthBase = store.get(C.K_HEALTH)
   var healthMarks: MutableMap<String, HealthEntry> = Health.normalize(store.get(C.K_HEALTH), clock()) // 容错读收敛单实现（G P3：与 check 层共用，防双份漂移）
 
   /* —— 分类条序（app.js buildCats 同序）：华语/欧美置顶（重命名跟随新名），自建分类次之，其余按数据序 —— */
@@ -49,10 +63,12 @@ class Library(
     return out.toList()
   }
 
-  fun reapplyCfg() { // 维护层改动后即时生效：回滚默认口径 → 重套 cfg → 重回绑（u 也随留底回滚，撤除追加源即刻生效）
+  fun reapplyCfg() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // 维护层改动后即时生效：回滚默认口径 → 重套 cfg → 重回绑（u 也随留底回滚，撤除追加源即刻生效）
     for (s in stations) if (s.dU.isNotEmpty()) { s.c = s.dCat; s.n = s.dName; s.u = s.dU.toMutableList() }
     applyCfg()
     rebind()
+    }
   }
 
   /* —— B1 源生命周期编辑（cfg 三字段整表写，写后 reapplyCfg 即时生效；索引一律 u 空间，
@@ -107,7 +123,12 @@ class Library(
   fun saveRecents() { store.set(C.K_RECENTS, JSONArray().apply { for (r in recents) put(JSONObject().put("k", r.k).put("n", r.n).put("u", JSONArray(r.u))) }.toString()) }
 
   /* —— 健康标记承载（分档生命周期函数在 check 层 Health 对象，这里只管持久化与挂标）—— */
-  fun saveHealth() { // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
+  fun saveHealth() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // FIFO 分额度裁剪（app.js saveHealth 同款）：疑似 1000 + 停运 1000，时间序扫描停运档最后才挤
+    if (HealthDomain.importing) return
+    if (store.get(C.K_HEALTH) != healthBase) {
+      healthBase = store.get(C.K_HEALTH); healthMarks = Health.normalize(healthBase, clock()); applyHealthToStations(); return
+    }
     val ks = healthMarks.keys.sortedBy { healthMarks[it]?.t ?: 0L }
     var n1 = 0; var n2 = 0
     for (k in ks) {
@@ -117,12 +138,26 @@ class Library(
     }
     val o = JSONObject()
     for ((k, e) in healthMarks) o.put(k, JSONObject().put("u", JSONArray(e.u)).put("t", e.t).put("t0", e.t0).put("n", e.n).put("perm", e.perm))
-    store.set(C.K_HEALTH, o.toString())
+    if (!store.setChecked(C.K_HEALTH, o.toString())) {
+      // 启动/重绑仍可只读装配；写失败不得把未提交的健康变化留在缓存。
+      healthBase = store.get(C.K_HEALTH); healthMarks = Health.normalize(healthBase, clock())
+      applyHealthToStations()
+      return
+    }
+    healthBase = store.get(C.K_HEALTH)
+    }
   }
-  fun applyHealthToStations() { // 先清后挂（G P1-1）：体检复活只删 marks，行内 health 残留 "dead" 会把台继续隐藏到
+  fun applyHealthToStations() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // 先清后挂（G P1-1）：体检复活只删 marks，行内 health 残留 "dead" 会把台继续隐藏到
     // 下次 reload——app.js patchHealth 复活即回归列表；先清后挂对 boot（本就全 null）无害
     for (s in stations) s.health = null
     for ((k, e) in healthMarks) { resolveEntry(k, e.u)?.health = "dead" }
+    }
+  }
+
+  internal fun acceptHealth(raw: String) {
+    healthBase = raw; healthMarks = Health.normalize(raw, clock())
+    HealthDomain.changed(); applyHealthToStations()
   }
 
   /* —— 歌曲历史（radio.songs，键 = 台主 URL——身份公理，改名/换分类不丢）—— */
@@ -185,7 +220,8 @@ class Library(
   }
 
   /* —— 生命周期 —— */
-  fun reload() { // parse(mainText/myText) → applySources → applyCfg → rebind → 挂死台标
+  fun reload() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // parse(mainText/myText) → applySources → applyCfg → rebind → 挂死台标
     val byKey = LinkedHashMap<String, Station>(); val byName = HashSet<String>()
     for (s in RadioTxt.parse(mainText)) { byKey[s.key] = s; byName.add(s.n) }
     for (st in STARTER) { // 精确重名的精选台不再并入（主列表同台已代表它）——代表台打 starter 位；装配现状不变
@@ -207,8 +243,13 @@ class Library(
     applyCfg()
     rebind()
     applyHealthToStations()
+    }
   }
-  fun rebind() { // 收藏/最近/死台标记按任一源 URL 回绑刷新键与快照（app.js rebind 同款，含孤儿清理）
+  fun rebind() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // 收藏/最近/死台标记按任一源 URL 回绑刷新键与快照（app.js rebind 同款，含孤儿清理）
+    if (store.get(C.K_HEALTH) != healthBase) {
+      healthBase = store.get(C.K_HEALTH); healthMarks = Health.normalize(healthBase, clock())
+    }
     val nf = ArrayList<FavEntry>()
     for (f in favs) {
       val st = resolveEntry(f.k, f.u)
@@ -230,15 +271,19 @@ class Library(
       else if (now - e.t0 < C.ORPHAN_CLEAN_DAYS * C.DAY_MS) hm[k] = e // 休眠孤儿 90 天清理
     }
     healthMarks = hm
-    saveHealth(); saveFavs(); saveRecents()
+    if (persistBindings) { saveHealth(); saveFavs(); saveRecents() }
+    }
   }
-  fun reloadStore() { // Store 被外部整体替换后（备份导入 applyAll）内存态全量重载：app.js applyServerStore 同款
+  fun reloadStore() { synchronized(HealthDomain.lock) {
+    HealthDomain.changed() // Store 被外部整体替换后（备份导入 applyAll）内存态全量重载：app.js applyServerStore 同款
     favs = loadFavs(store.get(C.K_FAVS))
     recents = loadRecents(store.get(C.K_RECENTS))
-    healthMarks = Health.normalize(store.get(C.K_HEALTH), clock())
+    healthBase = store.get(C.K_HEALTH)
+    healthMarks = Health.normalize(healthBase, clock())
     _cfg = CfgCodec.parse(store.get(C.K_CFG))
     for (s in stations) s.health = null // 清旧标记由 rebind 按 healthMarks 重挂
     rebind()
+    }
   }
 
   /* 维护层套用（app.js applyCfg 同款）：移动/重命名/手藏/追加源按「任一源 URL 命中」（变体换序免疫）；

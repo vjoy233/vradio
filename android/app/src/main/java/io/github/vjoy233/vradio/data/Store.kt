@@ -10,6 +10,8 @@ import java.nio.file.NoSuchFileException
 /* radio.* 的唯一持久化出口。初读失败时磁盘内容未知，整进程保持只读封锁；
    不以空内存重试覆盖，也不允许把空快照当作备份导出。 */
 object Store {
+  private const val RECEIPTS = "_androidAddedCheck"
+  internal const val RECEIPT_CAP = 20000
   private var file: File? = null
   private val mem = HashMap<String, String>()
   private var unknown = JSONObject()
@@ -101,6 +103,57 @@ object Store {
 
   @Synchronized
   fun versionIs(expected: Long): Boolean = trusted && version == expected
+
+  /** 私有操作历史不进入 snapshot/备份，所有既有写入与导入补偿经 unknown 原样保留。 */
+  @Synchronized internal fun healthReceipts(): Set<String> {
+    check(trusted) { "Store 不可信，无法确认历史回执" }
+    return parseReceipts(unknown)
+  }
+  private fun parseReceipts(root: JSONObject): Set<String> {
+    if (!root.has(RECEIPTS)) return emptySet()
+    val o = root.getJSONObject(RECEIPTS)
+    check(o.get("v") == 1) { "未知健康回执版本" }
+    val a = o.getJSONArray("ids"); check(a.length() <= RECEIPT_CAP) { "健康回执超限" }
+    val ids = (0 until a.length()).map { a.get(it).also { s -> check(s is String && runCatching { java.util.UUID.fromString(s).toString() == s }.getOrDefault(false)) } as String }
+    check(ids.distinct().size == ids.size) { "健康回执重复" }
+    return ids.toSet()
+  }
+  @Synchronized internal fun receiptsFor(dir: File): Set<String> {
+    val target = File(dir, "store.json")
+    if (file?.absoluteFile == target.absoluteFile) return healthReceipts()
+    // 纯同步调用者/测试可先于 Store.init；仍须可信读取私有容量，不能忽略磁盘历史。
+    return when (io.github.vjoy233.vradio.sync.SyncBarrier.probe(target)) {
+      io.github.vjoy233.vradio.sync.SyncBarrier.Presence.ABSENT -> emptySet()
+      io.github.vjoy233.vradio.sync.SyncBarrier.Presence.UNKNOWN -> error("无法读取健康回执容量")
+      io.github.vjoy233.vradio.sync.SyncBarrier.Presence.PRESENT -> {
+        check(Files.size(target.toPath()) <= 4 * 1024 * 1024) { "Store 超出恢复读取容量" }
+        val tokener = JSONTokener(Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(Files.readAllBytes(target.toPath()))).toString())
+        val root = tokener.nextValue() as? JSONObject ?: error("Store 根节点损坏")
+        check(tokener.nextClean() == '\u0000'); parseReceipts(root)
+      }
+    }
+  }
+
+  /** 健康 + 回执唯一提交点：先写新对象，成功后换内存；失败/冲突不发回执。 */
+  @Synchronized internal fun commitHealth(raw: String, ids: Set<String>, expected: Long): ApplyResult {
+    if (!trusted || file == null) return ApplyResult(ApplyOutcome.NOT_INITIALIZED, version)
+    if (version != expected) return ApplyResult(ApplyOutcome.CONFLICT, version)
+    if (!canBump()) return ApplyResult(ApplyOutcome.WRITE_FAILED, version)
+    require(ids.all { runCatching { java.util.UUID.fromString(it).toString() == it }.getOrDefault(false) }) { "非法健康回执 ID" }
+    val receipts = healthReceipts() + ids
+    if (receipts.size > RECEIPT_CAP) throw IllegalStateException("健康回执容量已满，请保留本机数据并升级后重试")
+    val next = JSONObject(unknown.toString())
+    if (receipts.isNotEmpty()) next.put(RECEIPTS, JSONObject().put("v", 1).put("ids", org.json.JSONArray(receipts.sorted())))
+    for ((k, v) in mem) if (k in C.KEYS) next.put(k, v)
+    next.put(C.K_HEALTH, raw)
+    bumpVersion()
+    return try {
+      writeTextAtomic(file!!, next.toString())
+      mem[C.K_HEALTH] = raw
+      if (next.has(RECEIPTS)) unknown.put(RECEIPTS, next.get(RECEIPTS))
+      ApplyResult(ApplyOutcome.SUCCESS, version)
+    } catch (_: Exception) { ApplyResult(ApplyOutcome.WRITE_FAILED, version) }
+  }
 
   private fun snapshotLocked(): Map<String, String> {
     check(trusted) { "store 初读失败，不能导出未知数据" }

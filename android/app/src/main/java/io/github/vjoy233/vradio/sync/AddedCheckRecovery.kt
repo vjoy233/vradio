@@ -112,15 +112,15 @@ internal class AddedCheckRecovery(private val dir: File,
   }
 
   fun prepare(radio: String, names: List<String>): Prepared {
-    require(names.size <= C.ADDED_CHECK_CAP) { "新增体检名单超限" }
+    require(names.size <= ITEM_CAP) { "新增体检名单超限（待办容量 $ITEM_CAP），未开始发布，旧任务已保留" }
     val old = recover(); val generation = UUID.randomUUID().toString()
     val set = names.toHashSet()
     val items = RadioTxt.parse(radio).filter { it.n in set && it.c != ClassifyCn.EU_CAT && it.c != ClassifyCn.INTL_CAT }.map {
       Item(UUID.randomUUID().toString(), generation, it.n, it.u.take(C.SRC_TOTAL_CAP).toList())
     }
     require(set.all { n -> items.any { it.name == n } }) { "新增体检名单无法回绑，未开始发布" }
+    require(old.items.size + items.size <= ITEM_CAP) { "新增台待办已满（容量 $ITEM_CAP），保留旧任务，请先完成体检" }
     parseState(stateJson(State(generation, old.assets + ("radio.txt" to hashText(radio)), items)))
-    require(old.items.size + items.size <= ITEM_CAP) { "新增台待办已满，保留旧任务，请先完成体检" }
     val receipts = Store.receiptsFor(dir)
     require(receipts.size + old.items.count { it.id !in receipts } + items.size <= Store.RECEIPT_CAP) { "健康回执容量已满，未开始发布，旧任务已保留" }
     val before = JSONObject()
@@ -154,6 +154,7 @@ internal class AddedCheckRecovery(private val dir: File,
   fun cleanup(receipts: Set<String>): State {
     val s = recover(); val rest = s.items.filterNot { it.id in receipts }
     if (rest.size != s.items.size) save(committed(s.copy(items = rest)))
+    if (rest.isEmpty()) HealthScopeWarning.clearOwnedLocked(dir, s.items.map { it.batch }.toSet())
     checkpoint("cleanup")
     return s.copy(items = rest)
   }

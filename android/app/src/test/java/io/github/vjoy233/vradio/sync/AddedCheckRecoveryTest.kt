@@ -184,13 +184,14 @@ class AddedCheckRecoveryTest {
   @Test fun 非空健康导入收尾完成回绑后允许体检() = runBlocking {
     val dir = tmp.newFolder(); publish(dir, "甲"); val lib = library(dir)
     val now = System.currentTimeMillis()
-    val marks = """{"旧分类|旧名":{"u":["http://example.org/甲.mp3"],"t":$now,"t0":$now,"n":2,"perm":0},"旧|孤儿":{"u":[],"t":1,"t0":1,"n":1,"perm":0}}"""
+    val marks = """{"旧分类|旧名":{"u":["http://old.example.org/gone.mp3","http://example.org/甲.mp3"],"t":$now,"t0":$now,"n":2,"perm":0},"旧|孤儿":{"u":[],"t":1,"t0":1,"n":1,"perm":0}}"""
     HealthDomain.beginImport()
     Store.applyAllChecked(mapOf(C.K_HEALTH to marks))
     lib.reloadStore(); lib.reload()
     assertNull(HealthTransaction.capture(lib, lib.stations))
     HealthDomain.endImport(); lib.reload()
     assertEquals(setOf("华语音乐|甲"), lib.healthMarks.keys)
+    assertEquals(listOf("http://example.org/甲.mp3"), lib.healthMarks.values.single().u)
     assertEquals(lib.healthMarks, Health.normalize(Store.get(C.K_HEALTH)))
     assertEquals(1, run(dir, lib).completed)
     assertEquals(3, count(lib))
@@ -525,6 +526,54 @@ class AddedCheckRecoveryTest {
     assertEquals(1, count(lib))
   }
 
+  @Test fun 端内同步真实子进程各写点强退可恢复() {
+    for (cut in listOf("prepared", "radio.txt", "stamp.json", "committed")) {
+      val dir = tmp.newFolder(); val recovery = AddedCheckRecovery(dir)
+      val p = recovery.prepare(AddedCheckCrashChild.FULL_OLD, listOf("旧"))
+      File(dir, "radio.txt").writeText(AddedCheckCrashChild.FULL_OLD); val old = recovery.commit(p)
+      child(dir, "fullPublish", cut)
+      val next = recovery.recover()
+      if (cut == "committed") {
+        assertNotEquals(old.generation, next.generation)
+        assertEquals(setOf("旧", "新增音乐"), next.items.map { it.name }.toSet())
+      } else {
+        assertEquals(old, next); assertEquals(AddedCheckCrashChild.FULL_OLD, File(dir, "radio.txt").readText())
+      }
+      assertFalse(HealthDomain.publishing)
+    }
+  }
+
+  @Test fun 健康最终落盘点再次核验版本且不覆盖新健康值() {
+    val dir = tmp.newFolder(); publish(dir, "甲"); library(dir)
+    val before = Store.snapshotVersioned()
+    Store.set(C.K_HEALTH, "{}")
+    val bytes = File(dir, "store.json").readBytes()
+    assertEquals(Store.ApplyOutcome.CONFLICT, Store.commitHealth("{}", setOf(UUID.randomUUID().toString()), before.healthVersion).outcome)
+    assertArrayEquals(bytes, File(dir, "store.json").readBytes()); assertTrue(Store.healthReceipts().isEmpty())
+  }
+
+  @Test fun 完成队列只清本协议同批告警() = runBlocking {
+    val dir = tmp.newFolder(); val state = publish(dir, "甲")
+    HealthScopeWarning.markLocked(dir, state.generation)
+    assertEquals(1, run(dir, library(dir)).completed)
+    assertNull(HealthScopeWarning.snapshot(dir).token)
+    val later = publish(dir, "乙")
+    HealthScopeWarning.markLocked(dir, UUID.randomUUID().toString())
+    assertEquals(1, run(dir, library(dir)).completed)
+    assertNotNull(HealthScopeWarning.snapshot(dir).token)
+    assertTrue(later.items.isNotEmpty())
+  }
+  @Test fun 五百零一项跨重启分轮执行不丢任务() = runBlocking {
+    val dir = tmp.newFolder(); val text = "华语音乐,#genre#\r\n" + (1..501).joinToString("\r\n") { "新增$it,http://example.org/$it.mp3" } + "\r\n"
+    val recovery = AddedCheckRecovery(dir)
+    val prepared = recovery.prepare(text, (1..501).map { "新增$it" })
+    File(dir, "radio.txt").writeText(text); recovery.commit(prepared)
+    assertEquals(AddedCheckRunner.Result(469, 32), run(dir, library(dir)))
+    assertEquals(AddedCheckRunner.Result(437, 32), run(dir, library(dir)))
+    assertEquals(64, Store.healthReceipts().size)
+    assertEquals(437, recovery.recover().items.size)
+  }
+
   private fun child(dir: File, mode: String, cut: String) {
     val urls = LinkedHashSet<String>()
     var loader: ClassLoader? = javaClass.classLoader
@@ -545,6 +594,7 @@ class AddedCheckRecoveryTest {
 /** 由真实新 JVM 执行；halt 跳过 finally/协程清理，模拟进程被系统回收。 */
 object AddedCheckCrashChild {
   const val RADIO = "华语音乐,#genre#\r\n新增,http://example.org/very-long-radio-source-for-offline-fixture-only/added-stream.mp3\r\n"
+  val FULL_OLD = "华语音乐,#genre#\r\n旧,http://example.org/old.mp3\r\n" + (1..799).joinToString("\r\n") { "音乐$it,http://example.org/m$it.mp3" } + "\r\n"
   fun http() = object : HttpText {
     override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? = when {
       url.contains("commits?") -> """[{"sha":"x","commit":{"committer":{"date":"2026-11-30T00:00:00Z"}}}]"""
@@ -556,14 +606,24 @@ object AddedCheckCrashChild {
   }
   @JvmStatic fun main(args: Array<String>): Unit = runBlocking {
     val dir = File(args[0]); val mode = args[1]; val cut = args[2]
-    if (mode == "publish") {
+    if (mode == "publish" || mode == "fullPublish") {
       AddedCheckTestHook.checkpoint = { if (it == cut) Runtime.getRuntime().halt(73) }
       AtomicWriteTestHook.rename = { from, to ->
         Files.move(from.toPath(), to.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
         if (to.name == cut) Runtime.getRuntime().halt(73)
         true
       }
-      LightUpdate(Gh(http(), 0), dir).applyForTest(File(dir, "radio.txt").readText())
+      if (mode == "publish") LightUpdate(Gh(http(), 0), dir).applyForTest(File(dir, "radio.txt").readText())
+      else {
+        val upstream = object : HttpText {
+          override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? =
+            if (url.contains("/repos/gaotianliuyun/gao/contents/radio.txt")) FULL_OLD + "新增音乐,http://example.org/new.mp3\r\n" else null
+        }
+        val raw = object : io.github.vjoy233.vradio.check.RawHttp {
+          override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): io.github.vjoy233.vradio.check.RawHttp.Resp? = null
+        }
+        SyncEngine(Gh(upstream, 0), io.github.vjoy233.vradio.check.CheckStream(raw), dir).run(FULL_OLD)
+      }
     } else {
       Store.init(dir)
       val lib = Library(Store, dir, File(dir, "radio.txt").readText()).apply { reload() }

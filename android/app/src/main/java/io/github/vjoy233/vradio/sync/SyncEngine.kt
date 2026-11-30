@@ -2,6 +2,7 @@ package io.github.vjoy233.vradio.sync
 
 import io.github.vjoy233.vradio.check.CheckStream
 import io.github.vjoy233.vradio.data.writeTextAtomic
+import io.github.vjoy233.vradio.data.RadioTxt
 import io.github.vjoy233.vradio.consts.C
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -23,8 +24,9 @@ import kotlinx.coroutines.sync.withLock
 private val EU_CAT = ClassifyCn.EU_CAT
 private val INTL_CAT = ClassifyCn.INTL_CAT
 
-class AddedCheckLimitException(val oldBarrier: Boolean) : IllegalStateException(
-  "新增电台体检名单超过上限 ${C.ADDED_CHECK_CAP}，未开始写入资产")
+class SyncRecoveredException(cause: Exception) : IllegalStateException("${cause.message}；发布恢复完成，资产与已提交见证一致，任务已保留", cause)
+class SyncRecoveryFailedException(cause: Exception, rollback: Exception) : IllegalStateException(
+  "${cause.message}；恢复失败：${rollback.message}，原始证据已保留，请勿清除应用数据", cause)
 
 class SyncEngine(private val gh: Gh, private val check: CheckStream, private val filesDir: File) {
 
@@ -53,7 +55,7 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     val addedNames: List<String>,    // 封顶 C.RING_CHECK_CAP（收藏点名 favsGone 用）
     val removedNames: List<String>,  // 同上
     val removedUrls: List<String>,   // 消失台 URL 集合（收藏点名第二通道，≤150）
-    val addedCheck: List<String>,    // 新增国内台（欧美两节过滤、500 封顶）——同步后增量体检名单
+    val addedCheck: List<String>,    // 新增国内台（欧美两节过滤、完整持久入队）——同步后增量体检名单
     val euKept: Int?, val euTotal: Int?,   // null=欧美获取失败保留旧分类
     val cnUpdated: Boolean,          // false=国内上游可疑/失败保留本地
     val logosCount: Int,             // logos.txt 重写条数；-1=未重写
@@ -72,7 +74,13 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     AddedCheckRecovery(filesDir).recover()
     // 调用方可能在等待锁前取得旧快照；锁内优先读取当前 filesDir 主库。
     val current = File(filesDir, "radio.txt").let { if (it.isFile) it.readText() else curText }
-    runLocked(current, log)
+    try { runLocked(current, log) }
+    catch (e: Exception) {
+      try { AddedCheckRecovery(filesDir).recover() }
+      catch (rollback: Exception) { throw SyncRecoveryFailedException(e, rollback) }
+      if (e is kotlinx.coroutines.CancellationException) throw e
+      throw SyncRecoveredException(e)
+    }
   }
 
   private suspend fun runLocked(curText: String, log: (String) -> Unit): SyncResult {
@@ -119,23 +127,13 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     val removedNames = oldNames.filter { !neuNames.contains(it) }
     val addedSet = addedNames.toHashSet()
     // 体检测名单（D4/R4）：新增台里的国内台（欧美两节同步期已逐个实测，跳过）；行序去重，超限则拒绝发布
-    val cnAdded = ArrayList<String>()
-    var secCat = ""
-    for (l in merged) {
-      if (l.endsWith("#genre#")) { secCat = l.removeSuffix(",#genre#"); continue }
-      if (secCat == EU_CAT || secCat == INTL_CAT) continue
-      val nm = l.substringBefore(',').trim()
-      if (nm.isNotEmpty() && addedSet.contains(nm) && !cnAdded.contains(nm)) cnAdded.add(nm)
-    }
-    if (cnAdded.size > C.ADDED_CHECK_CAP) {
-      log("新增电台体检名单超过上限 ${C.ADDED_CHECK_CAP}，中止写盘，保留原文件")
-      throw AddedCheckLimitException(SyncBarrier.active(filesDir))
-    }
     val mergedText = merged.joinToString("\r\n") + "\r\n"
+    val cnAdded = RadioTxt.parse(mergedText).filter { it.n in addedSet && it.c != EU_CAT && it.c != INTL_CAT }
+      .map { it.n }.distinct()
     val recovery = AddedCheckRecovery(filesDir)
     val prepared = recovery.prepare(mergedText, cnAdded)
     // 写主库前立持久屏障；中断后轻更新不得用旧 pending 或旧 stamp 覆盖端内数据。
-    if (cnAdded.isNotEmpty()) HealthScopeWarning.markLocked(filesDir)
+    if (cnAdded.isNotEmpty()) HealthScopeWarning.markLocked(filesDir, prepared.generation)
     SyncBarrier.begin(filesDir)
     writeTextAtomic(File(filesDir, "radio.txt"), mergedText)
     // stamp 随写（G P2-3）：不写的话 D7 check 会拿仓库既有提交判「有新版」，apply 用仓库数据覆盖刚同步出的

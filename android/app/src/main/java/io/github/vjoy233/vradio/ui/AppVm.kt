@@ -260,7 +260,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     val now = System.currentTimeMillis()
     val fact = withContext(Dispatchers.IO) {
       io.github.vjoy233.vradio.sync.SyncBarrier.mutex.withLock {
-        runCatching { AddedCheckRecovery(ctx.filesDir).recover(); Freshness.fact(ctx.filesDir) }.getOrNull()
+        runCatching {
+          AddedCheckRecovery(ctx.filesDir).recover()
+          Freshness.fact(ctx.filesDir) ?: if (light.radioText() == null)
+            Freshness.bundled(readAsset("radio-freshness.json"), readAsset("radio.txt").orEmpty()) else null
+        }.getOrNull()
       }
     }
     val state = Freshness.state(p, fact?.refreshedAt, fact?.provenance, now)
@@ -1066,7 +1070,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
   }
 
   /** 源动作编排（B1）：排序/禁用走 Library 整表写（reapplyCfg 即时生效）；恢复默认两动作彼此独立——
-   *  「恢复默认播放源」只清 srcmem2（人工序/禁用保留），「撤销人工源排序」只删 srcManualOrder。 */
+   *  「恢复默认播放源」清 srcmem2，当前台重播（人工序/禁用保留）；「撤销人工源排序」只删 srcManualOrder。 */
   fun srcEdit(s: Station, act: SourceAction) = viewModelScope.launch(Dispatchers.Main) {
     when (act) {
       is SourceAction.Move -> runCatching { lib.srcMove(s, act.index, act.up) }
@@ -1227,6 +1231,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
       var owner: Any? = null
       fun valid() = owner?.let { healthOwnership.backgroundIsValid(it) } == true &&
         !syncBusy.value && !updateBusy.value && !HealthDomain.importing
+      var roundCounts = IntArray(4)
       val runner = AddedCheckRunner(AddedCheckRecovery(ctx.filesDir),
         capture = { items -> withContext(Dispatchers.Main) {
           if (!valid()) null else AddedCheckRunner.capture(lib, items)
@@ -1234,7 +1239,9 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
         probe = { list -> probeAll(list, 2, "sync", { !valid() }) { _, _ -> } },
         commit = { snapshot, results, ids -> withContext(Dispatchers.Main) {
           val token = owner
-          token != null && healthOwnership.applyBackground(token) { commitHealth(snapshot, results, ids) != null } == true
+          token != null && healthOwnership.applyBackground(token) {
+            commitHealth(snapshot, results, ids)?.also { roundCounts = it.counts } != null
+          } == true
         } }, valid = ::valid)
       var backoff = 60_000L
       var lastError = ""
@@ -1250,7 +1257,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
             if (owner != null) {
               val result = withContext(Dispatchers.IO) { runner.runOnce() }
               remaining = result.remaining
-              if (result.completed > 0) { backoff = 60_000; lastError = "" }
+              if (result.completed > 0) {
+                backoff = 60_000; lastError = ""
+                toast("新增台本轮体检：正常 ${roundCounts[0]} 台、无效 ${roundCounts[1] + roundCounts[2]} 台、网络待查 ${roundCounts[3]} 台；完成 ${result.completed} 项，待办 ${result.remaining} 项")
+              }
+              refreshHealthScopeWarning()
               addedCheckMsg.value = if (result.remaining == 0) "" else "新增台体检待完成 ${result.remaining} 项（未匹配、隐藏、全禁或网络失败会保留重试）"
             }
           } else if (remaining != 0) addedCheckMsg.value = "新增台体检待完成 $remaining 项，将在网络策略允许且空闲时恢复"

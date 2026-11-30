@@ -25,7 +25,12 @@ internal object HealthScopeWarning {
     val active = barrierPresent(File(dir, "full-sync.pending"))
     return Snapshot(token, active, if (active) SyncBarrier.generation.get() else 0, markerGeneration)
   }
-  fun markLocked(dir: File) { markerGeneration++; writeTextAtomic(marker(dir), UUID.randomUUID().toString()) }
+  fun markLocked(dir: File, token: String = UUID.randomUUID().toString()) { markerGeneration++; writeTextAtomic(marker(dir), token) }
+  /** 只清本协议已完成批次的提示，旧屏障、未知 token 或其他发布者的告警继续保留。 */
+  fun clearOwnedLocked(dir: File, batches: Set<String>) {
+    val now = snapshotLocked(dir)
+    if (!now.legacyBarrier && now.token != null && now.token in batches) runCatching { marker(dir).delete() }
+  }
   suspend fun snapshot(dir: File): Snapshot = SyncBarrier.mutex.withLock { snapshotLocked(dir) }
   suspend fun completed(dir: File, seen: Snapshot) { acknowledge(dir, seen) }
   /** 只清用户实际看到的同一代提示；不得清理同步屏障或后来产生的提示。 */

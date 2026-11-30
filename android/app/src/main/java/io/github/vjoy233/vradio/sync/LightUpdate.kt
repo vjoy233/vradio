@@ -1,5 +1,6 @@
 package io.github.vjoy233.vradio.sync
 
+import io.github.vjoy233.vradio.data.RadioTxt
 import io.github.vjoy233.vradio.consts.C
 import io.github.vjoy233.vradio.data.writeTextAtomic   // AIbot P2-6：原子写收敛到 data 层单实现（本包原同款副本已删）
 import org.json.JSONObject
@@ -12,7 +13,7 @@ import kotlinx.coroutines.sync.withLock
    stamp.json（已应用 commitIso）。判新旧 = Gh.lastCommitIso(SELF, path) vs 本地 stamp
    （assets 打包基线 = assets/data-stamp.txt，AppVm 读后传入 check）。
    diff 的台名集合口径 = keyOf（分类|台名，安卓契约拍板——与 Web update-sources 纯台名口径不同，
-   分类挪动如实呈现 added/removed）；addedCheck = 新增国内台（欧美两节过滤，同步期已实测）封顶 500。
+   分类挪动如实呈现 added/removed）；addedCheck = 新增国内台（欧美两节过滤，同步期已实测）完整持久入队、每轮有界处理。
    所有失败返回 null 不抛，UI 层据 lastFailWhy 明示 toast 不静默。 */
 
 class LightUpdate(private val gh: Gh, private val filesDir: File,
@@ -74,11 +75,22 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
    *  oldRadioText = 当前生效全文（diff 旧侧）。 */
   suspend fun apply(oldRadioText: String): Result? = SyncBarrier.mutex.withLock {
     if (checkedGeneration == null) { lastFailWhy = "请先检查更新"; null }
-    else applyLocked(oldRadioText)
+    else applyRecovering(oldRadioText)
   }
 
   internal suspend fun applyForTest(oldRadioText: String): Result? = SyncBarrier.mutex.withLock {
-    applyLocked(oldRadioText)
+    applyRecovering(oldRadioText)
+  }
+
+  private suspend fun applyRecovering(oldRadioText: String): Result? {
+    var committed = false
+    try { return applyLocked(oldRadioText).also { committed = it != null } }
+    finally {
+      if (!committed) try {
+        recovery.recover()
+        if (lastFailWhy.isNotEmpty()) lastFailWhy += "；发布恢复完成，资产与已提交见证一致，任务已保留"
+      } catch (e: Exception) { lastFailWhy += "；恢复失败：${e.message}，原始证据已保留，请勿清除应用数据" }
+    }
   }
 
   private suspend fun applyLocked(oldRadioText: String): Result? {
@@ -109,21 +121,10 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     // diff：keyOf 台名集合（分类|台名）
     val oldKeys = keySet(currentRadio); val newKeys = keySet(radio)
     val addedKeys = newKeys - oldKeys; val removedKeys = oldKeys - newKeys
-    // addedCheck：新增国内台（欧美两节过滤、行序去重、500 封顶；按台名——增量体检按 s.n 匹配，update-sources 同口径）
+    // addedCheck：新增国内台（欧美两节过滤、行序去重、完整持久入队；按台名——增量体检按 s.n 匹配，update-sources 同口径）
     val addedNames = addedKeys.mapTo(HashSet()) { it.substringAfterLast('|') }
-    val addedCheck = ArrayList<String>()
-    var sec = ""
-    for (raw in radio.lineSequence()) {
-      val t = raw.trim()
-      if (t.isEmpty()) continue
-      if (t.endsWith("#genre#")) { sec = t.removeSuffix(",#genre#"); continue }
-      if (sec == ClassifyCn.EU_CAT || sec == ClassifyCn.INTL_CAT) continue
-      val nm = t.substringBefore(',').trim()
-      if (nm.isNotEmpty() && nm in addedNames && !addedCheck.contains(nm)) addedCheck.add(nm)
-    }
-    if (addedCheck.size > C.ADDED_CHECK_CAP) {
-      lastFailWhy = "新增电台体检名单超过上限 ${C.ADDED_CHECK_CAP}，未开始写入资产"; return null
-    }
+    val addedCheck = RadioTxt.parse(radio).filter { it.n in addedNames && it.c != ClassifyCn.EU_CAT && it.c != ClassifyCn.INTL_CAT }
+      .map { it.n }.distinct()
     // 落盘（批次提交协议，AIbot 三轮 P1：radio/meta/stamp 三件套须同批，stamp 末位写 = 提交标记）：
     // radio 必写——落盘失败即返回 null（底层兜底写失败时不保证旧文件原样留存）；
     // logos 非关键件失败不阻断（可重建，按实际盘面报告）；meta 写失败（磁盘/权限）≠ 整体失败——radio 已新，
@@ -135,7 +136,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     val prepared = try { recovery.prepare(radio, addedCheck) } catch (e: Exception) {
       lastFailWhy = "新增台任务准备失败：${e.message}"; return null
     }
-    if (addedCheck.isNotEmpty() && runCatching { HealthScopeWarning.markLocked(filesDir) }.isFailure) {
+    if (addedCheck.isNotEmpty() && runCatching { HealthScopeWarning.markLocked(filesDir, prepared.generation) }.isFailure) {
       lastFailWhy = "体检范围提示写入失败，未开始发布主库"; return null
     }
     val pending = File(filesDir, "light-update.pending")
@@ -183,7 +184,7 @@ class LightUpdate(private val gh: Gh, private val filesDir: File,
     val stampFile = File(filesDir, "stamp.json")
     val stampBefore = runCatching { if (stampFile.isFile) stampFile.readBytes().toList() else null }
     val stampWritten = runCatching { writeTextAtomic(stampFile, stampO.toString()) }.isSuccess
-    if (!stampWritten) { lastFailWhy = "stamp.json 落盘失败，发布尚未提交，下次读取将恢复旧资产"; return null }
+    if (!stampWritten) { lastFailWhy = "stamp.json 落盘失败，发布尚未提交"; return null }
     val stampAfter = runCatching { if (stampFile.isFile) stampFile.readBytes().toList() else null }
     val stampState = when {
       stampBefore.isFailure || stampAfter.isFailure -> FileState.CHANGED_OR_UNKNOWN

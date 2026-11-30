@@ -67,6 +67,7 @@ import io.github.vjoy233.vradio.stats.ListenTracker
 import io.github.vjoy233.vradio.sync.Gh
 import io.github.vjoy233.vradio.sync.LightUpdate
 import io.github.vjoy233.vradio.sync.Freshness
+import io.github.vjoy233.vradio.sync.HealthScopeWarning
 import io.github.vjoy233.vradio.sync.RadioMeta
 import io.github.vjoy233.vradio.sync.SyncEngine
 import io.github.vjoy233.vradio.widget.WidgetCommands
@@ -242,7 +243,7 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     publish = { healthScopeWarning.value = it },
     publishMessage = { it?.let(::toast) })
   private fun refreshHealthScopeWarning() { viewModelScope.launch { healthScopeUi.refresh() } }
-  fun acknowledgeHealthScopeWarning() { viewModelScope.launch { healthScopeUi.acknowledge() } }
+  fun acknowledgeHealthScopeWarning() { healthScopeWarning.value = false; viewModelScope.launch { healthScopeUi.acknowledge() } }
   val logoRetryPending = MutableStateFlow(false)
   private fun refreshLogoRetry() { logoRetryPending.value = io.github.vjoy233.vradio.sync.SyncBarrier.logoRetryPending(ctx.filesDir) }
   val freshnessPref = MutableStateFlow(Freshness.parse(Store.get(C.K_SYNC_FRESHNESS)))
@@ -1070,9 +1071,11 @@ class AppVm(private val ctx: Application) : AndroidViewModel(ctx) {
     when (act) {
       is SourceAction.Move -> runCatching { lib.srcMove(s, act.index, act.up) }
       is SourceAction.ToggleDisable -> runCatching { lib.srcDisabledToggle(s, act.index) }
-      SourceAction.RestoreDefault -> {                          // 仅清成功源记忆，不打断当前播放
+      SourceAction.RestoreDefault -> {                          // 当前台立即按默认链重播；人工序/禁用保留
         val had = PlayerHolder.forgetSrcOf(s)
-        setStatus(if (had) "已清除成功源记忆（人工顺序与禁用保留）" else "本无成功源记忆")
+        if (PlayerHolder.ui.value.station?.u?.firstOrNull() == s.u.firstOrNull()) {
+          startPlay(s); setStatus("已恢复默认播放源（人工顺序与禁用保留）")
+        } else setStatus(if (had) "已清除成功源记忆（人工顺序与禁用保留）" else "本无成功源记忆")
       }
       SourceAction.ResetOrder -> {                              // 撤销人工源排序（恢复同步原始顺序；禁用/追加源保留）
         runCatching { lib.srcOrderReset(s) }

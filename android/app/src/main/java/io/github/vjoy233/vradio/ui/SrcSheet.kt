@@ -324,7 +324,7 @@ fun SourceDetailSheet(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.RestoreDefault) }
           .padding(vertical = 8.dp, horizontal = 4.dp),
-      ) { Text("清除成功源记忆（不重播，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
+      ) { Text("恢复默认播放源（当前台立即重播，保留人工顺序与禁用）", fontSize = 13.sp, color = pal.dim) }
       if (station.mo != null) Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
           .clickable { onEdit(SourceAction.ResetOrder) }

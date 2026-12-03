@@ -24,7 +24,9 @@ internal object AddedCheckTestHook { var checkpoint: ((String) -> Unit)? = null 
 internal class AddedCheckRecovery(private val dir: File,
   private val write: (File, String) -> Unit = ::writeTextAtomic,
   private val checkpoint: (String) -> Unit = { AddedCheckTestHook.checkpoint?.invoke(it) }) {
-  data class Item(val id: String, val batch: String, val name: String, val urls: List<String>)
+  /** category 为空只为兼容上一协议遗留日志；新任务始终记录发布时的完整 分类|台名。 */
+  data class Item(val id: String, val batch: String, val name: String, val urls: List<String>,
+    val category: String = "")
   data class State(val generation: String, val assets: Map<String, String?>, val items: List<Item>)
   data class Prepared(val previous: State, val generation: String, val items: List<Item>, val radioHash: String)
   companion object {
@@ -62,7 +64,8 @@ internal class AddedCheckRecovery(private val dir: File,
   private fun digest(): Map<String, String?> = ASSETS.associateWith { bytes(File(dir, it))?.let(::hash) }
   private fun stateJson(s: State): JSONObject = JSONObject().put("generation", s.generation).put("assets", JSONObject().apply {
     for ((k, v) in s.assets) put(k, v ?: JSONObject.NULL)
-  }).put("items", JSONArray().apply { for (i in s.items) put(JSONObject().put("id", i.id).put("batch", i.batch).put("name", i.name).put("urls", JSONArray(i.urls))) })
+  }).put("items", JSONArray().apply { for (i in s.items) put(JSONObject().put("id", i.id).put("batch", i.batch)
+    .put("name", i.name).put("category", i.category).put("urls", JSONArray(i.urls))) })
   private fun parseState(o: JSONObject): State {
     val a = o.getJSONObject("assets"); require(a.keys().asSequence().toSet() == ASSETS.toSet())
     val assets = ASSETS.associateWith { k -> if (a.isNull(k)) null else a.get(k).let { require(it is String && HASH_RE.matches(it)); it as String } }
@@ -73,7 +76,9 @@ internal class AddedCheckRecovery(private val dir: File,
       val us = x.getJSONArray("urls"); require(us.length() in 1..C.SRC_TOTAL_CAP)
       val urls = (0 until us.length()).map { us.get(it).let { u -> require(u is String && u.length <= 4096 && (u.startsWith("http://") || u.startsWith("https://"))); u as String } }
       val name = x.getString("name"); require(name.isNotBlank() && name.length <= 1024)
-      Item(itemId, id(x.getString("batch")), name, urls)
+      val category = if (x.has("category")) x.getString("category") else ""  // v1 旧日志可缺省
+      require(category.length <= 1024)
+      Item(itemId, id(x.getString("batch")), name, urls, category)
     }
     return State(id(o.getString("generation")), assets, items)
   }
@@ -111,14 +116,23 @@ internal class AddedCheckRecovery(private val dir: File,
     return s
   }
 
-  fun prepare(radio: String, names: List<String>): Prepared {
-    require(names.size <= ITEM_CAP) { "新增体检名单超限（待办容量 $ITEM_CAP），未开始发布，旧任务已保留" }
+  fun prepare(radio: String, keys: List<String>): Prepared {
+    require(keys.size <= ITEM_CAP) { "新增体检名单超限（待办容量 $ITEM_CAP），未开始发布，旧任务已保留" }
     val old = recover(); val generation = UUID.randomUUID().toString()
-    val set = names.toHashSet()
-    val items = RadioTxt.parse(radio).filter { it.n in set && it.c != ClassifyCn.EU_CAT && it.c != ClassifyCn.INTL_CAT }.map {
-      Item(UUID.randomUUID().toString(), generation, it.n, it.u.take(C.SRC_TOTAL_CAP).toList())
+    // 生产调用传完整 分类|台名；无 | 的旧调用仍按台名兼容。绝不先退化成台名集合再过滤，
+    // 否则另一分类的同名台也会被误入同一批。
+    val wanted = keys.distinct().map { key ->
+      val cut = key.indexOf('|')
+      if (cut >= 0) key.substring(0, cut) to key.substring(cut + 1) else null to key
     }
-    require(set.all { n -> items.any { it.name == n } }) { "新增体检名单无法回绑，未开始发布" }
+    val items = RadioTxt.parse(radio).filter { row ->
+      wanted.any { (category, name) -> row.n == name && (category == null || row.c == category) }
+    }.filter { it.c != ClassifyCn.EU_CAT && it.c != ClassifyCn.INTL_CAT }.map {
+      Item(UUID.randomUUID().toString(), generation, it.n, it.u.take(C.SRC_TOTAL_CAP).toList(), it.c)
+    }
+    require(wanted.all { (category, name) -> items.any { it.name == name && (category == null || it.category == category) } }) {
+      "新增体检名单无法回绑，未开始发布"
+    }
     require(old.items.size + items.size <= ITEM_CAP) { "新增台待办已满（容量 $ITEM_CAP），保留旧任务，请先完成体检" }
     parseState(stateJson(State(generation, old.assets + ("radio.txt" to hashText(radio)), items)))
     val receipts = Store.receiptsFor(dir)

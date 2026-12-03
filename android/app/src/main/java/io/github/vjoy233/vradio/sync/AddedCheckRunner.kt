@@ -42,10 +42,15 @@ internal class AddedCheckRunner(
   }
 
   companion object {
-    private fun resolve(lib: Library, item: AddedCheckRecovery.Item): Station? =
-      lib.stations.filter { s -> item.urls.any { it in s.u } }.singleOrNull()?.takeIf {
+    private fun resolve(lib: Library, item: AddedCheckRecovery.Item): Station? {
+      val matches = lib.stations.filter { s -> item.urls.any { it in s.u } }
+      val keyed = item.category.takeIf { it.isNotBlank() }?.let { category ->
+        matches.filter { it.key == "$category|${item.name}" }.singleOrNull()
+      }
+      return (keyed ?: matches.singleOrNull())?.takeIf {
         !it.hidden && !lib.cfg.hideC.containsKey(it.c) && it.effOrder().isNotEmpty()
       }
+    }
     /** 任务绑定与源快照同时取得；不能用另一台的探测顺带确认歧义任务。 */
     fun capture(lib: Library, items: List<AddedCheckRecovery.Item>): Captured? = synchronized(HealthDomain.lock) {
       val bindings = items.mapNotNull { item -> resolve(lib, item)?.let { item to it } }

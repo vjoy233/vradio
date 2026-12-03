@@ -245,6 +245,11 @@ class AddedCheckRecoveryTest {
     val dir = tmp.newFolder(); val text = radio("甲") + "乙,http://example.org/乙.mp3\r\n"
     val recovery = AddedCheckRecovery(dir); val p = recovery.prepare(text, listOf("甲", "乙"))
     File(dir, "radio.txt").writeText(text); recovery.commit(p)
+    // 模拟上一协议日志：无 category，只能按 URL 回绑；共享源仍须保持歧义。
+    val journal = File(dir, AddedCheckRecovery.FILE); val root = JSONObject(journal.readText())
+    val items = root.getJSONObject("state").getJSONArray("items")
+    for (i in 0 until items.length()) items.getJSONObject(i).remove("category")
+    journal.writeText(root.toString())
     val lib = library(dir)
     lib.cfg = Cfg(srcs = mapOf("http://example.org/乙.mp3" to listOf("http://example.org/甲.mp3")))
     lib.reapplyCfg()
@@ -253,6 +258,18 @@ class AddedCheckRecoveryTest {
     assertEquals(1, lib.healthMarks.values.single().n)
     lib.cfg = Cfg(); lib.reapplyCfg()
     assertEquals(AddedCheckRunner.Result(0, 1), run(dir, lib))
+  }
+
+  @Test fun 完整分类键优先消解共享URL歧义() = runBlocking {
+    val dir = tmp.newFolder()
+    val text = "甲类,#genre#\r\n同名台,http://example.org/shared.mp3\r\n" +
+      "乙类,#genre#\r\n同名台,http://example.org/shared.mp3\r\n"
+    val recovery = AddedCheckRecovery(dir); val p = recovery.prepare(text, listOf("乙类|同名台"))
+    File(dir, "radio.txt").writeText(text); recovery.commit(p)
+    val lib = library(dir)
+    val captured = AddedCheckRunner.capture(lib, recovery.recover().items)!!
+    assertEquals("乙类|同名台", captured.health.stations.single().key)
+    assertEquals(setOf("乙类|同名台"), captured.ids.keys)
   }
 
   @Test fun 部分NET只确认有判据项目其余留待办() = runBlocking {
@@ -479,6 +496,18 @@ class AddedCheckRecoveryTest {
     assertEquals(Probe.OK, io.github.vjoy233.vradio.check.probeHealth(many, { verdict(if (it.endsWith("/5")) ok else dead) }))
     assertEquals(Probe.NET, io.github.vjoy233.vradio.check.probeHealth(many, { verdict(if (it.endsWith("/6")) net else dead) }))
     assertEquals(Probe.DEAD, io.github.vjoy233.vradio.check.probeHealth(many, { verdict(dead) }))
+    val recorded = ArrayList<String>()
+    val multi = io.github.vjoy233.vradio.model.Station("音乐", "丙", mutableListOf("http://a", "http://b"))
+    assertEquals(Probe.OK, io.github.vjoy233.vradio.check.probeHealth(multi, {
+      if (it == "http://a") error("单源异常")
+      verdict(ok)
+    }, { u, v -> recorded.add("$u:${v.code}") }))
+    assertEquals(listOf("http://a:NETWORK", "http://b:OK"), recorded)
+    assertEquals(Probe.NET, io.github.vjoy233.vradio.check.probeHealth(multi, { error("全部异常") }))
+    var cancelled: Throwable? = null
+    try { io.github.vjoy233.vradio.check.probeHealth(multi, { throw CancellationException("取消") }) }
+    catch (e: CancellationException) { cancelled = e }
+    assertTrue(cancelled is CancellationException)
   }
 
   @Test fun 健康写失败及初读不可信仍可装配且不会泄漏未提交缓存() {
@@ -597,10 +626,10 @@ object AddedCheckCrashChild {
   val FULL_OLD = "华语音乐,#genre#\r\n旧,http://example.org/old.mp3\r\n" + (1..799).joinToString("\r\n") { "音乐$it,http://example.org/m$it.mp3" } + "\r\n"
   fun http() = object : HttpText {
     override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? = when {
-      url.contains("commits?") -> """[{"sha":"x","commit":{"committer":{"date":"2026-11-30T00:00:00Z"}}}]"""
-      url.endsWith("/radio.txt") -> RADIO
-      url.endsWith("/logos.txt") -> "#".repeat(120)
-      url.endsWith("/radio-meta.json") -> JSONObject().put("v", 1).put("generatedAt", 1).put("stations", JSONObject()).put("padding", "x".repeat(120)).toString()
+      url.contains("commits?") -> """[{"sha":"${"a".repeat(40)}","commit":{"committer":{"date":"2026-11-30T00:00:00Z"}}}]"""
+      url.substringBefore('?').endsWith("/radio.txt") -> RADIO
+      url.substringBefore('?').endsWith("/logos.txt") -> "#".repeat(120)
+      url.substringBefore('?').endsWith("/radio-meta.json") -> JSONObject().put("v", 1).put("generatedAt", 1).put("stations", JSONObject()).put("padding", "x".repeat(120)).toString()
       else -> null
     }
   }

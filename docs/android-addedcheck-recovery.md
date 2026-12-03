@@ -6,7 +6,7 @@
 
 `AddedCheckRecovery` 在 `SyncBarrier.mutex` 内管理 `filesDir/added-check-recovery.json`，日志版本为 1。
 
-1. 主库/台标下载、计算 diff 和完整新增任务容量校验均在发布前完成；轻更新的可选 meta 仍沿用原有下载位置。轻更新保留分类|台名 diff，全量同步保留名称 diff；创建任务时从目标主库解析源 URL 快照，生成独立 batch/item UUID。
+1. 主库/台标下载、计算 diff 和完整新增任务容量校验均在发布前完成；轻更新把 radio/logos/meta 固定在同一个不可变发布 SHA，不会跨 default branch 代际混装。轻更新保留分类|台名 diff，全量同步保留名称 diff；任务保存发布时分类、台名与源 URL 快照，生成独立 batch/item UUID。
 2. prepare 原子写入前驱 committed state、下一代 UUID/任务/目标 radio 摘要，以及 radio/logos/meta/stamp、重试/屏障/提示文件的完整原字节。校验输入、旧资产、回退材料和容量后才允许修改资产。
 3. 沿用既有资产写入及可选件策略：logos 失败保旧，meta 失败清旧并在 stamp 标为不可绑定。radio、stamp 或最终发布见证失败，不提交新代际；失败退出前立即恢复，失败信息依据恢复结果生成，恢复失败则保留证据。
 4. 最后原子写 committed state，包含新代际、实际四资产摘要、全部旧未完成任务与新增任务。这是发布提交点，调用方是否收到 Result 不影响待办存活。
@@ -33,7 +33,7 @@
 
 恢复入口为 boot、同步结束、手动体检结束和导入结束。执行器在空闲时按 FULL_CHECK 网络策略执行：Wi-Fi 放行，蜂窝仅在用户已有允许设置时放行，需确认/禁止/离线/未知均等待，不擅自弹确认。手动请求立即作废背景提交权；取消和抢占保留任务。
 
-每轮最多 32 个 item、两个探测 worker，按队列轮转。无进展从 60 秒指数退避到 30 分钟；有进展恢复 60 秒。隐藏、隐藏分类、全禁、失配/歧义与 NET 不完成任务，设置页显示待办及失败原因，完成轮次汇报正常/无效/网络待查和剩余任务；手动按钮保持可点，点击立即请求后台让位。任一启用源成功即活；没有成功源且任一探测 NETWORK 时按 NET 保留，只有启用源全部有死台判据才确认 DEAD。
+每轮最多 32 个 item、两个探测 worker，按队列轮转。无进展从 60 秒指数退避到 30 分钟；有进展恢复 60 秒。回绑先要求任务源 URL 与当前台有交集，再优先命中完整 `分类|台名`；分类被移动/改名时退回 URL 唯一匹配。无分类的旧日志仍按 URL 回绑，共享 URL 歧义不会被猜测确认。隐藏、隐藏分类、全禁、失配/歧义与 NET 不完成任务，设置页显示待办及失败原因，完成轮次汇报正常/无效/网络待查和剩余任务；手动按钮保持可点，点击立即请求后台让位。任一启用源成功即活；单个启用源抛普通异常时记 NETWORK 后继续探测其余源，没有成功源且任一探测 NETWORK 时按 NET 保留，只有启用源全部有死台判据才确认 DEAD；取消异常始终向上传播。
 
 取消单批 500 名称限制，按 RadioTxt 实际解析的有效台生成完整任务；积压最多 5000 个 item，恢复日志最多 8MiB，单个名字/源 URL 最多 1024/4096 字符。receipt 最多 20000 个，暂不 GC；容量不足明确拒绝新批次，保留旧任务和历史。隐藏/失配项可以长期待办，恢复可匹配且可测后继续；没有静默过期或丢弃通道。
 
@@ -51,3 +51,9 @@
 - Windows / JDK 17 / 本地 Android SDK：`gradlew.bat test compileDebugAndroidTestKotlin` 成功。Debug、Release 各发现 544 项，0 失败、0 错误、2 项既有跳过；本批 `AddedCheckRecoveryTest` 各 35 项均通过，包括真实子进程强退。
 - 专项 worktree `npm test`：43 个测试文件，0 失败。`git diff --check` 通过。
 - 未执行真机或模拟器测试。instrumentation 仅编译通过，不作为播放、锁屏、Widget 或系统回收的设备验收证据；这些仍属于发布前设备门。
+
+## 2026-12-04 追加验收
+
+- 2026-12-03 review 的三项修复已落地：统一发布 SHA、完整分类键恢复、单源异常续测；健康 CAS 的既有 health/config 专属版本实现与回归保持不变。
+- Windows / JDK 17 / 本地 Android SDK：`gradlew.bat test compileDebugAndroidTestKotlin` 成功。Debug、Release 各 547 项，0 失败/错误，2 项既有跳过；instrumentation 编译通过。
+- `npm test`：43 个测试文件，0 失败；`git diff --check` 通过。未执行真机或模拟器测试。

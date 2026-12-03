@@ -128,10 +128,11 @@ class SyncEngine(private val gh: Gh, private val check: CheckStream, private val
     val addedSet = addedNames.toHashSet()
     // 体检测名单（D4/R4）：新增台里的国内台（欧美两节同步期已逐个实测，跳过）；行序去重，超限则拒绝发布
     val mergedText = merged.joinToString("\r\n") + "\r\n"
-    val cnAdded = RadioTxt.parse(mergedText).filter { it.n in addedSet && it.c != EU_CAT && it.c != INTL_CAT }
-      .map { it.n }.distinct()
+    val cnAddedRows = RadioTxt.parse(mergedText).filter { it.n in addedSet && it.c != EU_CAT && it.c != INTL_CAT }
+    val cnAdded = cnAddedRows.map { it.n }.distinct()
+    val cnAddedKeys = cnAddedRows.map { "${it.c}|${it.n}" }.distinct()
     val recovery = AddedCheckRecovery(filesDir)
-    val prepared = recovery.prepare(mergedText, cnAdded)
+    val prepared = recovery.prepare(mergedText, cnAddedKeys)
     // 写主库前立持久屏障；中断后轻更新不得用旧 pending 或旧 stamp 覆盖端内数据。
     if (cnAdded.isNotEmpty()) HealthScopeWarning.markLocked(filesDir, prepared.generation)
     SyncBarrier.begin(filesDir)

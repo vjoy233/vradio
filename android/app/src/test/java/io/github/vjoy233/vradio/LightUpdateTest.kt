@@ -1,6 +1,7 @@
 package io.github.vjoy233.vradio
 
 import io.github.vjoy233.vradio.sync.Gh
+import io.github.vjoy233.vradio.sync.AddedCheckRecovery
 import io.github.vjoy233.vradio.data.HttpText
 import io.github.vjoy233.vradio.data.AtomicWriteTestHook
 import io.github.vjoy233.vradio.data.writeTextAtomic
@@ -41,10 +42,15 @@ class LightUpdateTest {
   @get:Rule val tmp = TemporaryFolder()
 
   private class FakeHttp(private val map: Map<String, String?>) : HttpText {
-    override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? = map[url]
+    val requests = ArrayList<String>()
+    override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? {
+      requests.add(url)
+      return map[url] ?: map[url.substringBefore('?')]
+    }
   }
 
-  private fun commits(date: String) = """[{"sha":"x","commit":{"committer":{"date":"$date"}}}]"""
+  private fun commits(date: String, sha: String = "a".repeat(40)) =
+    """[{"sha":"$sha","commit":{"committer":{"date":"$date"}}}]"""
 
   private val radioV2 = listOf(
     "华语音乐,#genre#", "台A,http://a/1.mp3", "台B,http://b/1.mp3",       // 台B 新增
@@ -666,8 +672,8 @@ class LightUpdateTest {
     val map = fullMap(radio = large, meta = metaV1)
     val http = object : HttpText {
       override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? {
-        if (url.endsWith("contents/radio.txt")) { entered.complete(Unit); resume.await() }
-        return map[url]
+        if (url.contains("contents/radio.txt")) { entered.complete(Unit); resume.await() }
+        return map[url] ?: map[url.substringBefore('?')]
       }
     }
     val lu = LightUpdate(Gh(http, 0), dir)
@@ -747,6 +753,33 @@ class LightUpdateTest {
     assertEquals(sha, fact.version)
     assertEquals(java.time.Instant.parse("2026-10-01T00:00:00Z").toEpochMilli(), fact.refreshedAt)
     assertEquals("repository-radio-commit", fact.provenance)
+  }
+
+  @Test fun 轻更新三项资产锁定同一发布提交() = runBlocking {
+    val dir = tmp.newFolder()
+    val radioSha = "b".repeat(40); val logoSha = "c".repeat(40)
+    val map = fullMap(radioAt = "2026-10-01T00:00:00Z", logosAt = "2026-11-01T00:00:00Z", meta = metaV1) + mapOf(
+      "https://api.github.com/repos/vjoy233/vradio/commits?path=radio.txt&per_page=1" to commits("2026-10-01T00:00:00Z", radioSha),
+      "https://api.github.com/repos/vjoy233/vradio/commits?path=logos.txt&per_page=1" to commits("2026-11-01T00:00:00Z", logoSha))
+    val http = FakeHttp(map)
+    assertNotNull(LightUpdate(Gh(http, 0), dir).applyForTest(radioV1))
+    val assetRequests = http.requests.filter { it.contains("/contents/") }
+    assertEquals(3, assetRequests.size)
+    assertEquals(setOf(logoSha), assetRequests.map { Regex("ref=([0-9a-f]{40})").find(it)?.groupValues?.get(1) }.toSet())
+    assertTrue(http.requests.none { it.contains("?ref=x") })
+  }
+
+  @Test fun 同名台只按完整分类键进入新增体检任务() = runBlocking {
+    val dir = tmp.newFolder()
+    val old = "甲类,#genre#\r\n同名台,http://old.example.org/same.mp3\r\n" +
+      (1..20).joinToString("") { "旧台$it,http://old.example.org/$it.mp3\r\n" }
+    val neu = old + "乙类,#genre#\r\n同名台,http://new.example.org/same.mp3\r\n"
+    val http = FakeHttp(fullMap(radio = neu, meta = metaV1))
+    val result = LightUpdate(Gh(http, 0), dir).applyForTest(old)!!
+    assertEquals(listOf("同名台"), result.addedCheck)
+    val item = AddedCheckRecovery(dir).recover().items.single()
+    assertEquals("乙类", item.category)
+    assertEquals(listOf("http://new.example.org/same.mp3"), item.urls)
   }
 
   @Test fun 同步异常只在屏障存在时提示重启恢复() {

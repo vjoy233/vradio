@@ -1,6 +1,6 @@
 # PR #137 · 2026-11-30 Review by AIbot 核实与处理
 
-评审对象为 8429be2；已叠加 #101 的本轮修复。逐条处理，不修改其他 PR，不合并、不代发评论。
+初轮评审对象为 8429be2；已叠加 #101 的本轮修复。本文先逐条记录处理，再追加 2026-12-03 review 的本批复核。
 
 ## 采纳
 
@@ -25,3 +25,16 @@
 - Android `test compileDebugAndroidTestKotlin` 通过：Debug/Release 各 544 项，0 失败/错误，2 项既有条件跳过。
 - `AddedCheckRecoveryTest` 各 35 项全通过，新增普通写入继续提交、健康/配置 ABA、最终持久化点 CAS、手动/开机共用事务、非空导入、501 项跨重启分轮、同批告警清理，以及端内同步真实子进程 prepare/radio/stamp/committed 强退。
 - `npm test`：43 文件，0 失败；设备测试仅编译，没有运行真机/模拟器。
+
+## 2026-12-03 Review by AIbot 追加处理
+
+- P1 健康提交 CAS：当前 head 已经使用 `Store.healthVersionIs`，health/config 专属版本在普通音量、换歌、主题等写入后不推进；既有“手动和开机共用事务允许换歌但拒绝健康冲突”及健康/配置 ABA 用例继续覆盖。本轮未回退到全局版本。
+- P1 轻更新资产代际：radio.txt、logos.txt、radio-meta.json 全部从 radio/logos 两条路径最新提交中的同一精确 40 位 SHA 读取，不再让后两项跟随 default branch。无不可变 SHA 时在任何资产写入前拒绝；回归断言三项 contents 请求的 ref 完全相同，且 radio 新鲜度仍记录 radio 自身提交。
+- P1/P2 同名台分类：轻更新按完整 `分类|台名` 过滤新增台，恢复 item 新增可选 `category`；新任务的回绑优先要求 URL 交集且完整键命中，URL 唯一匹配只作旧日志/改名移动回退。缺字段的旧 v1 日志继续可读，共享 URL 歧义安全边界保留。
+- P2 多源异常：单源普通异常记一条 NETWORK 质量结论后继续探测后续启用源；后续源 OK 可判活，全部异常判 NET，`CancellationException` 继续向上传播。
+
+### 本批验证
+
+- Android `gradlew.bat test compileDebugAndroidTestKotlin`：Debug/Release 各 547 项，0 失败/错误，2 项既有条件跳过；instrumentation 编译通过。
+- `AddedCheckRecoveryTest`：36 项通过，覆盖同一发布 SHA、完整分类键、旧日志 URL 回退和逐源异常续测相关的生产链路。
+- `npm test`：43 文件，0 失败。

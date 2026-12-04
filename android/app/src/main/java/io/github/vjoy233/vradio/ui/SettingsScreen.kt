@@ -89,6 +89,7 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
   val healthBusy by vm.healthBusy.collectAsState()
   val healthProg by vm.healthProg.collectAsState()
   val healthResult by vm.healthResult.collectAsState()
+  val addedCheckMsg by vm.addedCheckMsg.collectAsState()
   val manualRun by vm.manualRun.collectAsState()
   val updateBusy by vm.updateBusy.collectAsState()
   val updateMsg by vm.updateMsg.collectAsState()
@@ -190,12 +191,13 @@ fun SettingsScreen(vm: AppVm, pad: PaddingValues) {
                 ItemTitle("手动体检", "逐台探测当前列表（含默认隐藏的死台），约几分钟；进行中可取消（已确认的标记保留）")
                 Button(
                   onClick = { if (manualRun) vm.cancelHealth() else vm.manualHealth() },
-                  enabled = !healthBusy || manualRun, modifier = Modifier.fillMaxWidth(),
+                  modifier = Modifier.fillMaxWidth(),
                 ) {
-                  Text(if (manualRun) "取消体检" else if (healthBusy) "体检中…" else "开始体检")   // B3：Web「取消体检」同款按钮翻转（sync.js health()）
+                  Text(if (manualRun) "取消体检" else if (healthBusy) "开始手动体检（后台让位）" else "开始体检")
                 }
                 if (healthProg.isNotEmpty()) Info(healthProg)
                 if (healthResult.isNotEmpty()) Info(healthResult)
+                if (addedCheckMsg.isNotEmpty()) Info(addedCheckMsg)
                 lightUnknown?.let { token ->
                   ItemTitle("旧轻更新状态未知", "端内同步接管了未完成的轻更新；相关文件状态可能未知。请检查本地数据，确认只清除提示，不代表恢复。")
                   OutlinedButton(onClick = { confirmUnknown = token }, modifier = Modifier.fillMaxWidth()) { Text("检查后清除告警") }

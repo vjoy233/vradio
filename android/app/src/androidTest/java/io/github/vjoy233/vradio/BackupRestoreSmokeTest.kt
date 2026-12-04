@@ -20,7 +20,7 @@ import org.junit.runner.RunWith
  * 走服务层入口（AppVm.applyConfirmed 的同一批构件），不依赖 UI。
  *
  * ⚠ 如实标注范围（review#40 P2-5）：本类是 **parser + Store 适配 smoke**——只验 v1/v2/v3 版本识别、
- * 13 键白名单、个人台数组、双 sidecar 解析，与 commitImport 走真实 Store 落盘这一条「提交面」；
+ * radio.* 白名单、个人台数组、双 sidecar 解析，与 commitImport 走真实 Store 落盘这一条「提交面」；
  * **不含**个人台真文件落盘（my-radio.txt）、双 sidecar 真文件落盘（quality.json/listen-stats.json）、
  * 失败回滚事务链、真实确认入口（AppVm.applyConfirmed UI 链）——这些由 JVM 层 BackupV3Test（真文件
  * 覆盖）与后续设备验收批次兜住，勿据本类全绿推断设备边界已完成（挂账见 §10 附录）。
@@ -52,7 +52,7 @@ class BackupRestoreSmokeTest {
     val p = Backup.parseImport(contractFixture("backup-v3.json"))
     assertNotNull("v3 黄金样本应可解析", p)
     assertEquals(3, p!!.ver)
-    assertEquals(13, p.data.size)
+    assertEquals(C.KEYS.toSet(), p.data.keys)
     for (k in p.data.keys) assertTrue("非白名单键 $k", C.KEYS.contains(k))
     assertEquals(listOf("自建,#genre#", "我的电台,https://example.test/live"), p.my)
     assertNotNull(p.quality)

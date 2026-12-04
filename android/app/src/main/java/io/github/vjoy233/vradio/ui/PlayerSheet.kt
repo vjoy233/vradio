@@ -31,9 +31,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberStandardBottomSheetState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -103,7 +102,8 @@ fun PlayerSheet(vm: AppVm, ui: PlayerUiState) {
   val st = ui.station
   val visual = playerVisual(ui)
   // sheet 状态一次打开生命周期内有效（文件头口径）：closePlayer 即移除 Composable，重开重新 remember
-  val sheetState = rememberStandardBottomSheetState(initialValue = SheetValue.PartiallyExpanded)  // Q10 半屏起步可拖全屏
+  // ModalBottomSheet 的系统返回会调用 hide；必须用 Modal 专用状态允许 hidden（Standard 状态默认 skipHidden）。
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)  // Q10 半屏起步可拖全屏
   val scope = rememberCoroutineScope()
 
   ModalBottomSheet(

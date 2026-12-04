@@ -25,6 +25,11 @@
 
 ## r4 扩展契约（B0 起生效，docs/plan-expansion-r4.md）
 
+- **Android addedCheck 持久恢复（2026-11-30）**：实现/私有文件及并发协议见
+  [android-addedcheck-recovery](../docs/android-addedcheck-recovery.md) 与 ADR-0004。`added-check-recovery.json`
+  为发布/待办日志，Store 内 `_androidAddedCheck` 为历史回执；两者不扩 radio.* 白名单、不进入便携备份。
+  发布前 prepare、发布后 committed、health+receipt 同文件原子提交；固定资产消费者先在 SyncBarrier 锁内恢复。
+
 - **仓库根 `contracts/` 是 Web/Android 双端共同契约面**：`radio-keys.json`（14 键白名单单一来源，三侧
   store.js KEYS / server.js STORE_KEYS / C.KEYS 漂移由 Web `test/contracts.js` 与 Android `ContractTest.kt`
   双端拦截）、`source-diagnostic.json`、`quality-summary.json`、`metadata-event.json`、`backup-v3.schema.json`、

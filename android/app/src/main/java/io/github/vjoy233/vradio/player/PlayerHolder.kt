@@ -212,7 +212,7 @@ object PlayerHolder {
   private fun noEnabledSrc(s: Station) {
     token++ // 作废在飞链（切换意图生效：原台停播，本台保持停播）
     halt = false; heldNext = false
-    exo.stop(); exo.clearMediaItems()
+    exo.playWhenReady = false; exo.stop(); exo.clearMediaItems()
     station = s; connecting = null
     curSi = -1; curPlay = ""; retried = false; lastKbps = 0
     markProgress()
@@ -258,7 +258,7 @@ object PlayerHolder {
     selectionGeneration++
     token++
     halt = false; heldNext = false
-    exo.stop(); exo.clearMediaItems()
+    exo.playWhenReady = false; exo.stop(); exo.clearMediaItems()
     Timeshift.reset() // B7 Spike 挂点④：停播彻底复位
     station = null; connecting = null
     cancelSleep()
@@ -361,7 +361,7 @@ object PlayerHolder {
       // 终结本次播放世代：新 VM 可能在耗尽后复用旧 boot token；若不递增，selectIfEmpty 会把
       // 已失败台当成仅选择态，而 resume() 又会沿用旧 curPlay/pctx 重连旧流（真实旧流误播）。
       markProgress()
-      exo.stop(); exo.clearMediaItems()
+      exo.playWhenReady = false; exo.stop(); exo.clearMediaItems()
       uiMut.update { it.copy(st = PState.IDLE, station = null, srcIdx = -1, mode = "", noSrc = false, song = "", kbps = 0,
         status = "⚠ 全部源失败，建议点「体检」或「同步源」") }
       return

@@ -56,4 +56,13 @@
 
 - 2026-12-03 review 的三项修复已落地：统一发布 SHA、完整分类键恢复、单源异常续测；健康 CAS 的既有 health/config 专属版本实现与回归保持不变。
 - Windows / JDK 17 / 本地 Android SDK：`gradlew.bat test compileDebugAndroidTestKotlin` 成功。Debug、Release 各 547 项，0 失败/错误，2 项既有跳过；instrumentation 编译通过。
-- `npm test`：43 个测试文件，0 失败；`git diff --check` 通过。未执行真机或模拟器测试。
+- `npm test`：43 个测试文件，0 失败；`git diff --check` 通过。该次提交验证阶段尚未接入设备；同一环境的模拟器实测见下一节。
+
+## 2026-12-04 ApkStart 模拟器验收
+
+- 运行环境：Windows 10.0.19045，ApkStart 0.6.4 内置 Android 14/API 34 `sdk_gphone64_x86_64`（AVD `apkstart`，720×1280，指定 ADB 端口 5044）。APK 通过 ApkStart 的 APK 路径安装流程写入并由 `--launch` 启动。
+- Release：`assembleRelease` 成功，APK 大小 2,965,402 bytes，SHA-256 `BCAD6AA315E8007531195213EE423A254FE09F427B830FAEC985BCBF7B6464D5`，APK Signature Scheme v2 校验通过；安装后版本 0.1.0，主列表、筛选、电台详情、逐源诊断和源生命周期入口均可操作。
+- 常规 instrumentation + 本机 fixture：25 项、0 失败；其中 4 项隔离设备用例按设计跳过。随后分别注入 `b3Isolated=true` 与 `observeSelfRelease=true` 重跑：B3 播放/后台/熄屏/任务移除 3 项全通过，SelfController 释放观察 1 项通过。fixture 实际收到 `/__health`、`/direct.mp3` 与切源请求。
+- 设备测试发现并修复：终态清空未复位 `playWhenReady`；Full Player 错用 Standard sheet state 导致系统返回时 `hide()` 抛异常。测试同时改为通过系统级 Back 验证 ModalBottomSheet 独立窗口的返回层级。
+- ApkStart 该 AVD 的 Wi-Fi 已连接并获得地址，但 guest DNS 对公网域名持续返回 unknown host；公网电台因此正确进入“源失败/网络待查”状态，没有崩溃。确定性播放验收使用仓库 Android fixture，不把该宿主网络问题误判为应用播放失败。
+- 本验收证明 API 34 模拟器上的装配、播放状态机、后台/熄屏生命周期、UI 返回链和安装包启动；仍不替代 ColorOS 等实体设备、锁屏通知样式、厂商后台策略和 Widget 桌面刷新验收。

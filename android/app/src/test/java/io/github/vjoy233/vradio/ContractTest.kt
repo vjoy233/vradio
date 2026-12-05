@@ -4,6 +4,7 @@ import io.github.vjoy233.vradio.consts.C
 import io.github.vjoy233.vradio.data.Backup
 import io.github.vjoy233.vradio.data.CfgCodec
 import io.github.vjoy233.vradio.data.QualityStore
+import io.github.vjoy233.vradio.discovery.DiscoverySourceParser
 import io.github.vjoy233.vradio.model.DiagnosticResult
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -43,6 +44,22 @@ class ContractTest {
     assertEquals(declared.size, declared.map { it.second }.distinct().size) // 无重复值（重名键必被上两条拦截，这里兜底）
   }
 
+  @Test fun discoverySourceContractMatchesParser() {
+    val dc = JSONObject(res("radio-discovery.json"))
+    val limits = dc.getJSONObject("limits")
+    val constants = dc.getJSONObject("constants")
+    assertEquals(constants.getString("source"), DiscoverySourceParser.SOURCE)
+    assertEquals(constants.getString("license"), DiscoverySourceParser.LICENSE)
+    assertEquals(limits.getInt("bytes"), DiscoverySourceParser.MAX_BYTES)
+    assertEquals(limits.getInt("items"), DiscoverySourceParser.MAX_ITEMS)
+    assertEquals(limits.getInt("manifestBytes"), DiscoverySourceParser.MAX_MANIFEST_BYTES)
+    assertEquals(limits.getInt("name"), DiscoverySourceParser.MAX_NAME)
+    assertEquals(limits.getInt("genre"), DiscoverySourceParser.MAX_GENRE)
+    assertEquals(limits.getInt("url"), DiscoverySourceParser.MAX_URL)
+    val g = JSONObject(res("fixtures/discovery-c3-golden.json")).getJSONArray("cases")
+    assertTrue(g.length() >= 10)
+    assertTrue((0 until g.length()).any { g.getJSONObject(it).getString("id") == "valid-utc-zero-millis" })
+  }
   @Test fun backupV2FixtureReadable() { // Android 现行 v2 导出格式 ↔ fixture 互读
     val p = Backup.parseImport(res("fixtures/backup-v2.json"))
     assertNotNull(p)

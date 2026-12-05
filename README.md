@@ -183,11 +183,14 @@ vradio/
 ├── logos.js          # 台标数据唯一所有者：三级来源解析/永久缓存/收藏+正在播优先补全/坏图回退
 ├── app.js            # 应用层：列表/搜索/分类/收藏/双视图渲染/⚙ 维护面板/电台详情中心/发现页/曲讯轮询+歌曲历史/键盘快捷键（状态集中 + 单一 render 入口）
 ├── sync.js           # 同步/体检编排（手动全量 + 开机静默 + 同步后增量 + 首启基线四通道；diff 摘要 + 收藏台点名）：只调用 App/Player 暴露的接口
-├── features.js       # 发布开关（metadataV2/listenStats/discovery/uiRefresh，2026-11 起默认全开；localStorage['feat.*'] 可临时覆盖）
+├── features.js       # 发布开关（metadataV2/listenStats/discovery/uiRefresh；C3 discoverySidecar 固定默认 false，localStorage['feat.*'] 可临时覆盖）
 ├── srcorder.js       # 源顺序/禁用决策纯函数（Web/安卓双端同语义单一来源，applyCfg 与播放决策链共用）
 ├── server.js         # 静态服务 + /proxy 流代理 + /api/*（sync/check(含 detail=1 结构化探活)/mystation/nowplaying/store/quality/myradio/listenstats，SSRF/CSRF/键白名单护栏齐备）
 ├── update-sources.js # 源同步引擎：双上游拉取 + 欧美台逐个实测过滤 + 结构化探活 checkDetail + 台标提取 + diff 摘要 + 网络安全护栏（可独立 CLI 运行）
-├── contracts/        # 双端契约单一来源：radio-keys.json 键白名单 + 诊断/质量/元数据/备份 v3 schema + fixtures 黄金样本（Web/安卓两侧测试共同点名）
+├── contracts/        # 双端契约单一来源：radio-keys.json 键白名单 + 诊断/质量/元数据/备份 v3/精选 sidecar schema + fixtures 黄金样本（Web/安卓两侧测试共同点名）
+├── discovery-sidecar.js # C3 精选 sidecar 只读加载器（脚本默认不加载；硬关闭、整份校验、损坏回退）
+├── discovery-publish.js # C3 独立快照发布器（只写调用方目录；归一化落盘 + rename 前复读校验）
+├── tools/            # c3-evidence.js：离线证据算术检查（固定 NO_GO，不联网/不发布）
 ├── test/             # 零依赖测试体系 L0–L5：run.js 总入口 + harness/（假时钟/假浏览器/HTTP fixture）+ 30+ 用例文件 + nightly/（drills/real-sources/soak 夜间演练）
 ├── ui-demo/          # 浏览器 E2E 脚本：pr-smoke.cjs PR 门 / multi-tab.cjs 多标签对抗 / browser-matrix.cjs 十视口矩阵（.ci/browser/ 为独立 Playwright 工具目录）
 ├── android/          # 安卓原生版（Kotlin + Compose + Media3，monorepo 子目录）：详见 android/README.md
@@ -217,7 +220,7 @@ vradio/
 - [x] 本地收听统计 + 发现页 + 完整备份 v3（含质量/统计 sidecar 跨机迁移，B3/B4）
 - [x] 自动化测试体系 L0–L5：契约/单元/服务端矩阵/浏览器 PR 门/夜间演练（[docs/testing-strategy-2026-11.md](docs/testing-strategy-2026-11.md)）
 - [ ] 安卓原生 app（**持续迭代中**：原生 Kotlin+Compose+Media3、monorepo `android/` 子目录，已可打包 APK、应用内「检查数据更新」直拉仓库最新电台库——见 [android/README.md](android/README.md) 与 [docs/plan-android.md](docs/plan-android.md)；移动场景访问不到 localhost 网络，不走 Web 响应式/PWA 路线——owner 拍板）
-- [ ] 欧美台数据加量（人工精选流清单第三上游，待现有列表洗净后再议）
+- [ ] 欧美台数据加量（C3 人工精选流清单第三上游仍 No-Go：代码硬关闭/契约与发布器已隔离，待真实上游、两轮国内直连与真人试听证据；见 [docs/c3-recommended-radio-gate-2026-11.md](docs/c3-recommended-radio-gate-2026-11.md)）
 - [ ] 收听统计查看界面（统计已按日落库并随备份迁移，暂无专门的总览 UI）
 - [ ] 回听（节目回放 catch-up：先做技术验证 spike，仅限个人本地使用）
 

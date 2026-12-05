@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "kind": "radio-discovery-sidecar",
+  "description": "C3 精选候选独立 sidecar 的 Web/Android 共消费契约。它只冻结字节、结构、归一化与校验语义，不证明来源、许可、真人试听或直连真实性；生产消费仍须由独立发布门授权。",
+  "constants": {
+    "v": 1,
+    "source": "recommended-radio-streams",
+    "license": "CC0-1.0"
+  },
+  "limits": {
+    "bytes": 524288,
+    "items": 300,
+    "manifestBytes": 4096,
+    "name": 200,
+    "genre": 120,
+    "url": 2048
+  },
+  "generatedAt": "固定 UTC RFC3339 三位毫秒：YYYY-MM-DDTHH:mm:ss.SSSZ；Date.parse/Instant.parse 必须成功且重新格式化后字节相同（.000Z 合法，缺少毫秒、偏移时区和非真实日期拒绝）。",
+  "sidecar": {
+    "required": ["v", "source", "license", "commit", "generatedAt", "items"],
+    "commit": "小写 40 位十六进制；每个 item.commit 必须与根 commit 完全相同。",
+    "items": "1..300 条；整份有效或整份拒绝，不得静默跳过非法条目；URL 精确重复也整份拒绝。"
+  },
+  "item": {
+    "required": ["name", "url", "genre", "upstream", "commit"],
+    "name": "字符串；trim 后 1..200 字符，按展示文本处理。",
+    "url": "字符串；trim 后 1..2048 字符，仅 http/https，host 非空，禁止空白、引号、尖括号、用户信息与 fragment。",
+    "genre": "字符串；trim 后 0..120 字符。",
+    "upstream": "字符串，必须等于 constants.source。",
+    "commit": "字符串，必须等于 sidecar.commit。"
+  },
+  "manifest": {
+    "required": ["v", "sha256", "bytes"],
+    "sha256": "sidecar UTF-8 原始字节的 SHA-256；同时作为代目录名。",
+    "bytes": "sidecar UTF-8 原始字节数，1..524288。"
+  },
+  "normalization": [
+    "sidecar 字段类型必须精确匹配；数字/布尔值不得被 optString 等 API 强转成字符串。",
+    "name/url/genre 仅做首尾 trim；不截断、不清洗后继续。",
+    "任何条目字段缺失/类型错误/越界/upstream 或 commit 不匹配/精确 URL 重复，都使整份 sidecar 无效。",
+    "发布器只序列化归一化后的对象，并在代目录 rename 前按同一契约复读校验。"
+  ],
+  "tests": {
+    "contract": "test/contracts.js",
+    "web": "test/discovery-sidecar.js + test/discovery-publish*.js",
+    "android": "DiscoverySourceTest + ContractTest.kt",
+    "golden": "contracts/fixtures/discovery-c3-golden.json"
+  }
+}

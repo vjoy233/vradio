@@ -135,4 +135,27 @@ for (const f of ['backup-v2.json', 'backup-v3.json']) {
     && lc.tests.contract.includes('ContractTest'), 'listen-stats-summary 缺双端测试点名');
 }
 
-console.log(`contract keys OK: ${expected.length}（web/server/android 三侧一致；excluded ${spec.excluded.length}）`);
+// C3 精选 sidecar 契约（Web/Android 共用；行为测试分别在 test/discovery-sidecar.js 与 DiscoverySourceTest）
+{
+  const dc = JSON.parse(fs.readFileSync('contracts/radio-discovery.json', 'utf8'));
+  assert.strictEqual(dc.version, 1);
+  assert.strictEqual(dc.kind, 'radio-discovery-sidecar');
+  assert.strictEqual(dc.constants.source, 'recommended-radio-streams');
+  assert.strictEqual(dc.constants.license, 'CC0-1.0');
+  const S = require('../discovery-sidecar');
+  assert.strictEqual(S.SOURCE, dc.constants.source);
+  assert.strictEqual(S.LICENSE, dc.constants.license);
+  assert.strictEqual(S.MAX, dc.limits.items);
+  assert.strictEqual(S.MAX_BYTES, dc.limits.bytes);
+  assert.strictEqual(S.MAX_MANIFEST, dc.limits.manifestBytes);
+  assert.strictEqual(S.MAX_NAME, dc.limits.name);
+  assert.strictEqual(S.MAX_GENRE, dc.limits.genre);
+  assert.strictEqual(S.MAX_URL, dc.limits.url);
+  assert.ok(dc.tests.web.includes('test/discovery-sidecar.js'));
+  assert.ok(dc.tests.android.includes('DiscoverySourceTest'));
+  const g = JSON.parse(fs.readFileSync('contracts/fixtures/discovery-c3-golden.json', 'utf8'));
+  assert.ok(Array.isArray(g.cases) && g.cases.length >= 10, 'C3 golden 样本不足');
+  assert.ok(g.cases.some(c => c.id === 'valid-utc-zero-millis' && c.accept));
+  assert.ok(g.cases.some(c => c.id === 'invalid-empty-items' && !c.accept));
+  assert.ok(g.cases.some(c => c.id === 'invalid-duplicate-url' && !c.accept));
+}console.log(`contract keys OK: ${expected.length}（web/server/android 三侧一致；excluded ${spec.excluded.length}）`);

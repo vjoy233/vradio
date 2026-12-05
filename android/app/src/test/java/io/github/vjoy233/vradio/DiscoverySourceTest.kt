@@ -26,7 +26,7 @@ class DiscoverySourceTest {
   @Test fun rejectsOversizeAndTooManyItems() {
     assertNull(DiscoverySourceParser.parse(body, 8))
     val item = body.substringAfter("\"items\":[").substringBeforeLast("]}")
-    fun withItems(n: Int) = body.substringBefore("\"items\":[") + "\"items\":[" + List(n) { item }.joinToString(",") + "]}"
+    fun withItems(n: Int) = body.substringBefore("\"items\":[") + "\"items\":[" + List(n) { item.replace("http://example.com/a", "http://example.com/$it") }.joinToString(",") + "]}"
     assertEquals(300, DiscoverySourceParser.parse(withItems(300))!!.items.size)
     assertNull(DiscoverySourceParser.parse(withItems(301)))
   }

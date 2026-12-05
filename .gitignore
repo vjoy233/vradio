@@ -28,3 +28,6 @@ docs/ui-audit-assets/
 # 夜间层运行产物（review#41：每轮 <run-id>/ 子目录不入 git，防历史报告冒充本轮证据；历史人工样例在 samples/ 保留）
 /docs/test-reports/nightly/*
 !/docs/test-reports/nightly/samples/
+
+# C3 独立精选快照默认落盘目录（发布器可指定其它目录）
+/discovery-snapshots/

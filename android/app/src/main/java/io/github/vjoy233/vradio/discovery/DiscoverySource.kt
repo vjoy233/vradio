@@ -2,8 +2,10 @@ package io.github.vjoy233.vradio.discovery
 
 import org.json.JSONObject
 import java.security.MessageDigest
-import java.time.Instant
 import java.net.URI
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 /** C3 预发布只读精选 sidecar 解析面；不联网、不写文件、不接主库/UI。 */
 data class DiscoveryItem(
@@ -29,12 +31,31 @@ object DiscoverySourceParser {
   const val MAX_BYTES = 512 * 1024
   const val MAX_ITEMS = 300
   const val MAX_MANIFEST_BYTES = 4096
-  private const val SOURCE = "recommended-radio-streams"
+  const val MAX_NAME = 200
+  const val MAX_GENRE = 120
+  const val MAX_URL = 2048
+  const val SOURCE = "recommended-radio-streams"
+  const val LICENSE = "CC0-1.0"
   private val SHA = Regex("[0-9a-f]{40}")
   private val HASH = Regex("[0-9a-f]{64}")
   private val ISO = Regex("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z")
+  // Instant.toString() 会把 .000Z 归一化为秒级；固定三位 formatter 才能与 Web Date#toISOString 同口径。
+  private val ISO_FORMAT = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSX").withZone(ZoneOffset.UTC)
 
-  private fun urlOk(s: String): Boolean = runCatching { val u = URI(s); (u.scheme == "http" || u.scheme == "https") && !u.host.isNullOrBlank() && !s.any { it <= ' ' || it == '"' || it == '<' || it == '>' } }.getOrDefault(false)
+  private fun str(o: JSONObject, key: String): String? = o.opt(key) as? String
+
+  private fun canonicalInstant(s: String): Instant? {
+    if (!ISO.matches(s)) return null
+    val instant = runCatching { Instant.parse(s) }.getOrNull() ?: return null
+    return instant.takeIf { ISO_FORMAT.format(it) == s }
+  }
+
+  private fun urlOk(s: String): Boolean = runCatching {
+    val u = URI(s)
+    (u.scheme?.lowercase() == "http" || u.scheme?.lowercase() == "https") &&
+      !u.host.isNullOrBlank() && u.rawUserInfo == null && u.rawFragment == null &&
+      !s.any { it <= ' ' || it == '"' || it == '<' || it == '>' }
+  }.getOrDefault(false)
 
   fun parse(text: String, maxBytes: Int = MAX_BYTES): DiscoverySource? {
     if (maxBytes < 1 || text.isEmpty() || text.length > maxBytes || text.length > MAX_BYTES) return null
@@ -42,37 +63,39 @@ object DiscoverySourceParser {
     if (bytes.size > maxBytes || bytes.size > MAX_BYTES) return null
     return runCatching {
       val o = JSONObject(text)
-      if (o.optInt("v", -1) != 1 || o.optString("source") != SOURCE ||
-        o.optString("license") != "CC0-1.0") return@runCatching null
-      val commit = o.optString("commit")
-      val generated = o.optString("generatedAt")
-      if (!SHA.matches(commit) || !ISO.matches(generated) || runCatching { Instant.parse(generated) }.isFailure || Instant.parse(generated).toString() != generated) return@runCatching null
+      val source = str(o, "source")
+      val license = str(o, "license")
+      val commit = str(o, "commit")
+      val generated = str(o, "generatedAt")
+      if (o.opt("v") != 1 || source != SOURCE || license != LICENSE ||
+        commit == null || !SHA.matches(commit) || generated == null || canonicalInstant(generated) == null) return@runCatching null
       val a = o.optJSONArray("items") ?: return@runCatching null
-      if (a.length() > MAX_ITEMS) return@runCatching null
+      if (a.length() !in 1..MAX_ITEMS) return@runCatching null
+      val seen = HashSet<String>(a.length())
       val items = ArrayList<DiscoveryItem>(a.length())
       for (i in 0 until a.length()) {
         val x = a.optJSONObject(i) ?: return@runCatching null
-        val name = x.optString("name").trim()
-        val url = x.optString("url").trim()
-        val genre = x.optString("genre").trim()
-        val upstream = x.optString("upstream").trim()
-        val ic = x.optString("commit")
-        if (name.isEmpty() || name.length > 200 || genre.length > 120 ||
-          upstream != SOURCE || !urlOk(url) || url.length > 2048 || ic != commit) return@runCatching null
+        val name = str(x, "name")?.trim() ?: return@runCatching null
+        val url = str(x, "url")?.trim() ?: return@runCatching null
+        val genre = str(x, "genre")?.trim() ?: return@runCatching null
+        val upstream = str(x, "upstream") ?: return@runCatching null
+        val ic = str(x, "commit") ?: return@runCatching null
+        if (name.isEmpty() || name.length > MAX_NAME || genre.length > MAX_GENRE ||
+          upstream != SOURCE || !urlOk(url) || url.length > MAX_URL || ic != commit || !seen.add(url)) return@runCatching null
         items += DiscoveryItem(name, url, genre, upstream, ic)
       }
-      DiscoverySource(1, SOURCE, "CC0-1.0", commit, generated, items)
+      DiscoverySource(1, SOURCE, LICENSE, commit, generated, items)
     }.getOrNull()
   }
 
   fun parseManifest(text: String): DiscoveryManifest? {
     if (text.isEmpty() || text.length > MAX_MANIFEST_BYTES || text.toByteArray(Charsets.UTF_8).size > MAX_MANIFEST_BYTES) return null
     return runCatching {
-    val o = JSONObject(text)
-    val h = o.optString("sha256")
-    val n = o.optInt("bytes", -1)
-    if (o.optInt("v", -1) != 1 || !HASH.matches(h) || n < 1 || n > MAX_BYTES) null
-    else DiscoveryManifest(1, h, n)
+      val o = JSONObject(text)
+      val h = str(o, "sha256")
+      val n = o.opt("bytes")
+      if (o.opt("v") != 1 || h == null || !HASH.matches(h) || n !is Int || n < 1 || n > MAX_BYTES) null
+      else DiscoveryManifest(1, h, n)
     }.getOrNull()
   }
 

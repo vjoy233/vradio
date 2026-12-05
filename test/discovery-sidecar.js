@@ -11,11 +11,22 @@ const noWebApi = cp.execFileSync(process.execPath, ['-e', `
 assert.strictEqual(noWebApi, '');
 require('./harness/web-api').install();
 const S = require('../discovery-sidecar');
-const sha = 'a'.repeat(40), raw = {v:1,source:'recommended-radio-streams',license:'CC0-1.0',commit:sha,items:[{name:'x',url:'https://x'}]};
-assert.equal(S.normalize(raw).length, 1);
+const contract = require('../contracts/radio-discovery.json');
+const sha = 'a'.repeat(40), generatedAt = '2026-11-26T00:00:00.000Z';
+const item = {name:' x ',url:'https://x',genre:' ambient ',upstream:'recommended-radio-streams',commit:sha};
+const raw = {v:1,source:'recommended-radio-streams',license:'CC0-1.0',commit:sha,generatedAt,items:[item]};
+assert.equal(S.MAX, contract.limits.items);
+assert.equal(S.MAX_BYTES, contract.limits.bytes);
+assert.equal(S.MAX_MANIFEST, contract.limits.manifestBytes);
+assert.deepStrictEqual(S.normalize(raw)[0], {name:'x',url:'https://x',genre:'ambient',upstream:'recommended-radio-streams',commit:sha});
+assert.equal(S.normalize({...raw,generatedAt:'2026-11-26T00:00:00Z'}).length, 0);
+assert.equal(S.normalize({...raw,items:[]}).length, 0);
+assert.equal(S.normalize({...raw,items:[item,{...item,name:'dup'}]}).length, 0);
+assert.equal(S.normalize({...raw,items:[{...item,genre:3}]}).length, 0);
+assert.equal(S.normalize({...raw,items:[{...item,url:'https://u:p@example.com/live'}]}).length, 0);
 assert.deepStrictEqual(S.normalize({...raw,commit:'abc'}), []);
 assert.deepStrictEqual(S.normalize({...raw,license:'invalid'}), []);
-assert.deepStrictEqual(S.normalize({...raw,items:[{name:'x',url:'https://x',commit:'b'.repeat(40)}]}), []);
+assert.deepStrictEqual(S.normalize({...raw,items:[{...item,commit:'b'.repeat(40)}]}), []);
 (async()=>{
   let aborted = false;
   assert.deepStrictEqual(await S.load((u,o)=>{o.signal.addEventListener('abort',()=>aborted=true);return new Promise(()=>{});}, 'x', 5), []);
@@ -28,7 +39,7 @@ assert.deepStrictEqual(S.normalize({...raw,items:[{name:'x',url:'https://x',comm
   assert.equal((await S.load(async()=>response([{value:bytes,done:false}]),'x')).length,1);
   assert.deepStrictEqual(await S.load(async()=>({ok:true,headers:{get:()=>null}}), 'x'), []);
   const crypto = require('crypto'); globalThis.crypto = crypto.webcrypto;
-  const valid = {...raw,generatedAt:'2026-11-26T00:00:00.000Z'};
+  const valid = raw;
   const payload = Buffer.from(JSON.stringify(valid)), id = crypto.createHash('sha256').update(payload).digest('hex'), broken = 'b'.repeat(64);
   const routes = {'snap/current.json':JSON.stringify({v:1,current:broken,previous:id}), ['snap/'+broken+'/manifest.json']:JSON.stringify({v:1,sha256:broken,bytes:1}), ['snap/'+broken+'/radio-discovery.json']:'x', ['snap/'+id+'/manifest.json']:JSON.stringify({v:1,sha256:id,bytes:payload.length}), ['snap/'+id+'/radio-discovery.json']:payload};
   const fetcher = async url => { if (!(url in routes)) throw Error('missing'); return response([{value:Buffer.from(routes[url]),done:false}]); };

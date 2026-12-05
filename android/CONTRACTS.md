@@ -38,7 +38,11 @@
   diagnostic-results）。
   Android 经 `app/build.gradle.kts` 的 test resources 接线读取（`getResource("radio-keys.json")` /
   `getResource("fixtures/…")`），改契约文件两侧行为都会被测试点名。
-- **`radio.cfg` v2**：新增 `v`（无 v 视为 v1，迁移 = 补版本语义不动字段）与源生命周期三字段
+- **C3 精选 sidecar（隔离态，未产出消费）**：`contracts/radio-discovery.json` 冻结
+  `DiscoverySourceParser` 与 Web `discovery-sidecar.js` 的共同字节/字段/归一化语义：固定 UTC 三位毫秒时间、
+  `.000Z` 合法、1..300 条、整份有效或整份拒绝、URL 去重/禁用户信息与 fragment；共享黄金样本
+  `contracts/fixtures/discovery-c3-golden.json`，两边测试同步点名。Android 解析器无产品引用、不落文件/不联网；
+  Web 默认不加载脚本，发布器 `discovery-publish.js` 只写调用方目录且 rename 前按同一契约复读校验。- **`radio.cfg` v2**：新增 `v`（无 v 视为 v1，迁移 = 补版本语义不动字段）与源生命周期三字段
   `srcManualOrder` / `srcDisabled` / `srcLabels`（清洗口径 = srcs 同款 URL 数组映射；语义接线在 B1）。
   Web `normCfg/migrateCfgV1` ↔ Android `CfgCodec.parse/toJson` 必须保持 round-trip 一致。
 - **sidecar 分层**：质量/收听统计等不进 `radio.*` 主 Store、不占 2MB 配额；Web 走专用 `/api/quality`

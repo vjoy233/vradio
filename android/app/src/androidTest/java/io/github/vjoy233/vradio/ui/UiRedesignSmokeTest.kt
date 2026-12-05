@@ -280,18 +280,22 @@ class UiRedesignSmokeTest {
     assertTrue("Full Player 应展开", vmRef!!.playerExpanded.value)
     // 选源（子 sheet 1）→ 返回 → Full Player 仍在
     composeRule.onNodeWithText("选源").performClick()
-    composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("恢复默认源").fetchSemanticsNodes().isNotEmpty() }
-    scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-    composeRule.waitForIdle()
-    assertTrue("返回后应回 Full Player（选源层收起）", vmRef!!.playerExpanded.value && !vmRef!!.showSrc.value)
+    composeRule.waitUntil(5_000) { vmRef!!.showSrc.value }
+    assertTrue("选源层应打开", vmRef!!.showSrc.value)
+    composeRule.waitUntil(5_000) {
+      composeRule.onAllNodesWithText("个源，点行切换", substring = true).fetchSemanticsNodes().isNotEmpty()
+    }
+    systemBack()
+    assertTrue("返回后应回 Full Player（选源层收起，player=${vmRef!!.playerExpanded.value}, src=${vmRef!!.showSrc.value}）",
+      vmRef!!.playerExpanded.value && !vmRef!!.showSrc.value)
     composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("正在播放").fetchSemanticsNodes().isNotEmpty() }
     // 歌史（子 sheet 2）→ 返回 → 返回 → Full Player 关
     composeRule.onNodeWithText("歌史").performClick()
     composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("歌曲历史").fetchSemanticsNodes().isNotEmpty() }
-    scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-    composeRule.waitForIdle()
-    assertTrue("返回后应回 Full Player（歌史层收起）", vmRef!!.playerExpanded.value && !vmRef!!.showSongs.value)
-    scenario!!.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+    systemBack()
+    assertTrue("返回后应回 Full Player（歌史层收起，player=${vmRef!!.playerExpanded.value}, songs=${vmRef!!.showSongs.value}）",
+      vmRef!!.playerExpanded.value && !vmRef!!.showSongs.value)
+    systemBack()
     composeRule.waitUntil(5_000) { !vmRef!!.playerExpanded.value }
     assertFalse("连续返回后 Full Player 应关闭", vmRef!!.playerExpanded.value)
   }
@@ -365,6 +369,15 @@ class UiRedesignSmokeTest {
   /** Role 匹配（本 BOM ui-test 无顶层 hasRole——本地拼装，contains+[] 双保险防缺属性抛错） */
   private fun hasRole(r: Role) = SemanticsMatcher("role=$r") { node ->
     node.config.contains(SemanticsProperties.Role) && node.config[SemanticsProperties.Role] == r
+  }
+
+  /** ModalBottomSheet 在独立窗口消费系统 Back；Activity dispatcher 会跳过该层，不能用于子 sheet 返回链。 */
+  private fun systemBack() {
+    val ok = InstrumentationRegistry.getInstrumentation().uiAutomation
+      .performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+    assertTrue("系统 Back 事件应被接受", ok)
+    SystemClock.sleep(300)
+    composeRule.waitForIdle()
   }
 
   /** 轮询播放状态到目标（PlayerHolder.ui StateFlow 跨线程读安全；100ms 步进，PlaybackSmokeTest 同款） */

@@ -87,7 +87,7 @@ internal fun writeTextAtomic(f: File, text: String) {
       AtomicWriteTestHook.tempWrite?.invoke(tmp, text) ?: tmp.writeText(text)
       if (!rename(tmp, f)) throw java.io.IOException("atomic rename failed: ${f.name}")
     } finally {
-      if (tmp.exists() && tmp != f) tmp.delete()
+      runCatching { if (tmp.exists() && tmp != f) tmp.delete() }
     }
   }
 }

@@ -1,6 +1,7 @@
 package io.github.vjoy233.vradio
 
 import io.github.vjoy233.vradio.sync.Gh
+import io.github.vjoy233.vradio.sync.AddedCheckRecovery
 import io.github.vjoy233.vradio.data.HttpText
 import io.github.vjoy233.vradio.data.AtomicWriteTestHook
 import io.github.vjoy233.vradio.data.writeTextAtomic
@@ -22,6 +23,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.yield
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -40,10 +42,15 @@ class LightUpdateTest {
   @get:Rule val tmp = TemporaryFolder()
 
   private class FakeHttp(private val map: Map<String, String?>) : HttpText {
-    override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? = map[url]
+    val requests = ArrayList<String>()
+    override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? {
+      requests.add(url)
+      return map[url] ?: map[url.substringBefore('?')]
+    }
   }
 
-  private fun commits(date: String) = """[{"sha":"x","commit":{"committer":{"date":"$date"}}}]"""
+  private fun commits(date: String, sha: String = "a".repeat(40)) =
+    """[{"sha":"$sha","commit":{"committer":{"date":"$date"}}}]"""
 
   private val radioV2 = listOf(
     "华语音乐,#genre#", "台A,http://a/1.mp3", "台B,http://b/1.mp3",       // 台B 新增
@@ -434,25 +441,23 @@ class LightUpdateTest {
     assertEquals(true to true, next.stampHashOk())
   }
 
-  @Test fun stamp写失败不回滚并由哈希拒绝旧见证() = runBlocking {
+  @Test fun stamp写失败不提交发布且重启恢复完整前驱() = runBlocking {
     val dir = tmp.newFolder()
     val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     assertNotNull(lu.applyForTest(radioV1))
     val oldStamp = lu.stamp()
+    val oldTasks = io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover().items
     injectRenameFail("stamp.json")
     val newRadio = radioV2 + "新台,http://new/1.mp3\r\n"
     val next = LightUpdate(Gh(FakeHttp(fullMap(radio = newRadio,
       radioAt = "2026-10-11T00:00:00Z", meta = metaV1)), 0), dir)
-    val result = next.applyForTest(radioV2)!!
-    assertFalse(result.stampWritten)
-    assertTrue(lightUpdateMessage(result, false).contains("更新标记写入失败"))
-    assertEquals(newRadio, next.radioText())
+    assertNull(next.applyForTest(radioV2))
+    assertTrue(next.lastFailWhy.contains("尚未提交"))
+    AtomicWriteTestHook.rename = null
+    val restored = next.assets()
+    assertEquals(radioV2, restored.radio)
     assertEquals(oldStamp, next.stamp())
-    val h = next.stampHashOk()
-    assertEquals(false to true, h)
-    val bound = RadioMeta.bound(true, true, next.stampMetaOk(), h.first, h.second)
-    assertFalse(bound)
-    assertTrue(lightUpdateMessage(result, bound).contains("元数据未通过同批见证"))
+    assertEquals(oldTasks, io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover().items)
     assertEquals("2026-10-11T00:00:00Z", next.check(next.stamp()!!))
   }
 
@@ -540,12 +545,15 @@ class LightUpdateTest {
         meta = if (failure == "meta") null else metaV1)
       if (failure == "stamp") injectRenameFail("stamp.json")
       val first = LightUpdate(Gh(FakeHttp(broken), 0), dir)
-      val result = first.applyForTest(radioV1)!!
-      assertTrue(result.retryPending)
-      assertEquals(radioV2, first.radioText())
-      if (failure == "stamp") AtomicWriteTestHook.rename = null
+      val result = first.applyForTest(radioV1)
+      if (failure == "stamp") {
+        assertNull(result); AtomicWriteTestHook.rename = null
+      } else {
+        assertTrue(result!!.retryPending)
+        assertEquals(radioV2, first.radioText())
+      }
       val restarted = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
-      assertEquals("2026-10-10T00:00:00Z", restarted.check("2026-10-10T00:00:00Z"))
+      assertEquals("2026-10-10T00:00:00Z", restarted.check(if (failure == "stamp") "2026-10-01T00:00:00Z" else "2026-10-10T00:00:00Z"))
       val recovered = restarted.applyForTest(radioV2)!!
       assertFalse(recovered.retryPending)
       assertEquals(logosV2, restarted.logosText())
@@ -555,18 +563,15 @@ class LightUpdateTest {
     }
   }
 
-  @Test fun 旧stamp恰好匹配时按见证而非写入结果显示绑定() = runBlocking {
+  @Test fun 相同内容stamp失败也不能借旧代际提交新任务() = runBlocking {
     val dir = tmp.newFolder()
     val lu = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
     lu.applyForTest(radioV1)!!
+    val old = io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover()
     injectRenameFail("stamp.json")
-    val r = lu.applyForTest(radioV2)!!
-    assertFalse(r.stampWritten)
-    val h = lu.stampHashOk()
-    val bound = RadioMeta.bound(true, true, lu.stampMetaOk(), h.first, h.second)
-    assertTrue(bound)
-    assertTrue(lightUpdateMessage(r, bound).contains("元数据同批见证通过"))
-    assertTrue(r.retryPending)
+    assertNull(lu.applyForTest(radioV2))
+    AtomicWriteTestHook.rename = null
+    assertEquals(old, io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover())
   }
 
   @Test fun 端内同步屏障跨重启禁止旧轻更新覆盖() = runBlocking {
@@ -581,7 +586,7 @@ class LightUpdateTest {
       val before = java.io.File(dir, "radio.txt").readText()
       val next = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
       assertNull(next.check("2026-10-10T00:00:00Z"))
-      assertTrue(next.lastFailWhy.contains("端内同步未完成"))
+      assertTrue(next.lastFailWhy.contains(if (stage == "beforeRadio" || stage == "sameRadio") "端内同步未完成" else "发布恢复失败"))
       assertNull(next.applyForTest(before))
       assertEquals(before, java.io.File(dir, "radio.txt").readText())
       SyncBarrier.finish(dir)
@@ -667,8 +672,8 @@ class LightUpdateTest {
     val map = fullMap(radio = large, meta = metaV1)
     val http = object : HttpText {
       override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): String? {
-        if (url.endsWith("contents/radio.txt")) { entered.complete(Unit); resume.await() }
-        return map[url]
+        if (url.contains("contents/radio.txt")) { entered.complete(Unit); resume.await() }
+        return map[url] ?: map[url.substringBefore('?')]
       }
     }
     val lu = LightUpdate(Gh(http, 0), dir)
@@ -748,6 +753,33 @@ class LightUpdateTest {
     assertEquals(sha, fact.version)
     assertEquals(java.time.Instant.parse("2026-10-01T00:00:00Z").toEpochMilli(), fact.refreshedAt)
     assertEquals("repository-radio-commit", fact.provenance)
+  }
+
+  @Test fun 轻更新三项资产锁定同一发布提交() = runBlocking {
+    val dir = tmp.newFolder()
+    val radioSha = "b".repeat(40); val logoSha = "c".repeat(40)
+    val map = fullMap(radioAt = "2026-10-01T00:00:00Z", logosAt = "2026-11-01T00:00:00Z", meta = metaV1) + mapOf(
+      "https://api.github.com/repos/vjoy233/vradio/commits?path=radio.txt&per_page=1" to commits("2026-10-01T00:00:00Z", radioSha),
+      "https://api.github.com/repos/vjoy233/vradio/commits?path=logos.txt&per_page=1" to commits("2026-11-01T00:00:00Z", logoSha))
+    val http = FakeHttp(map)
+    assertNotNull(LightUpdate(Gh(http, 0), dir).applyForTest(radioV1))
+    val assetRequests = http.requests.filter { it.contains("/contents/") }
+    assertEquals(3, assetRequests.size)
+    assertEquals(setOf(logoSha), assetRequests.map { Regex("ref=([0-9a-f]{40})").find(it)?.groupValues?.get(1) }.toSet())
+    assertTrue(http.requests.none { it.contains("?ref=x") })
+  }
+
+  @Test fun 同名台只按完整分类键进入新增体检任务() = runBlocking {
+    val dir = tmp.newFolder()
+    val old = "甲类,#genre#\r\n同名台,http://old.example.org/same.mp3\r\n" +
+      (1..20).joinToString("") { "旧台$it,http://old.example.org/$it.mp3\r\n" }
+    val neu = old + "乙类,#genre#\r\n同名台,http://new.example.org/same.mp3\r\n"
+    val http = FakeHttp(fullMap(radio = neu, meta = metaV1))
+    val result = LightUpdate(Gh(http, 0), dir).applyForTest(old)!!
+    assertEquals(listOf("同名台"), result.addedCheck)
+    val item = AddedCheckRecovery(dir).recover().items.single()
+    assertEquals("乙类", item.category)
+    assertEquals(listOf("http://new.example.org/same.mp3"), item.urls)
   }
 
   @Test fun 同步异常只在屏障存在时提示重启恢复() {
@@ -942,65 +974,40 @@ class LightUpdateTest {
     assertFalse(RadioMeta.bound(true, lu.metaText() != null, lu.stampMetaOk(), h2.first, h2.second))
   }
 
-  @Test fun 新增名单容量限制在真实入口写入前执行() = runBlocking {
+  @Test fun 超过单批500完整持久入队而总容量超限拒绝() = runBlocking {
     fun radio(n: Int) = "华语音乐,#genre#\r\n" + (1..n).joinToString("\r\n") { "新台$it,http://radio/$it.mp3" } + "\r\n"
-    val cap = io.github.vjoy233.vradio.consts.C.ADDED_CHECK_CAP
+    val recoveryCap = io.github.vjoy233.vradio.sync.AddedCheckRecovery.ITEM_CAP
     val lightDir = tmp.newFolder()
-    File(lightDir, "radio.txt").writeText(radioV1)
-    File(lightDir, "stamp.json").writeText("old-stamp")
-    val lu = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap + 1))), 0), lightDir)
-    assertNull(lu.applyForTest(radioV1))
-    assertTrue(lu.lastFailWhy.contains("超过上限"))
-    assertEquals(radioV1, File(lightDir, "radio.txt").readText())
-    assertEquals("old-stamp", File(lightDir, "stamp.json").readText())
-    assertFalse(File(lightDir, "light-update.pending").exists())
-    val within = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap))), 0), tmp.newFolder())
-    assertEquals(cap, within.applyForTest(radioV1)!!.addedCheck.size)
-    val retry = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(cap + 1))), 0), tmp.newFolder())
-    assertTrue(retry.applyForTest(radio(cap + 1))!!.addedCheck.isEmpty())
-
-    val old = radio(810)
-    val dir = tmp.newFolder()
-    File(dir, "radio.txt").writeText(old)
-    File(dir, "stamp.json").writeText("old-stamp")
-    val upstream = radio(1311)
+    val lu = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(501))), 0), lightDir)
+    assertEquals(501, lu.applyForTest(radioV1)!!.addedCheck.size)
+    assertEquals(501, io.github.vjoy233.vradio.sync.AddedCheckRecovery(lightDir).recover().items.size)
+    val before = File(lightDir, "radio.txt").readBytes()
+    val overflow = LightUpdate(Gh(FakeHttp(fullMap(radio = radio(recoveryCap + 1))), 0), lightDir)
+    assertNull(overflow.applyForTest(radioV1))
+    assertTrue(overflow.lastFailWhy.contains("已满"))
+    assertArrayEquals(before, File(lightDir, "radio.txt").readBytes())
+    assertEquals(501, io.github.vjoy233.vradio.sync.AddedCheckRecovery(lightDir).recover().items.size)
+    val old = radio(810); val dir = tmp.newFolder(); File(dir, "radio.txt").writeText(old)
     val cnUrl = "https://api.github.com/repos/gaotianliuyun/gao/contents/radio.txt"
     val raw = object : RawHttp {
       override suspend fun get(url: String, timeoutMs: Long, maxBytes: Long, headers: Map<String, String>): RawHttp.Resp? = null
     }
-    val logs = mutableListOf<String>()
-    val failure = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) { logs.add(it) } }.exceptionOrNull()
-    assertTrue(failure is IllegalStateException && failure.message!!.contains("超过上限"))
-    assertTrue(logs.any { it.contains("超过上限") })
-    assertEquals(old, File(dir, "radio.txt").readText())
-    assertEquals("old-stamp", File(dir, "stamp.json").readText())
-    assertFalse(SyncBarrier.active(dir))
-    assertEquals("同步未完成：${failure!!.message}", syncFailureMessage(failure as Exception, false))
+    val result = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to radio(1311))), 0), CheckStream(raw), dir).run(old)
+    assertTrue(result.ok); assertEquals(501, result.addedCheck.size)
+    val recovery = io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir)
+    val committed = recovery.recover(); assertEquals(501, committed.items.size)
+    val failure = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to radio(1311 + recoveryCap + 1))), 0), CheckStream(raw), dir).run(old) }.exceptionOrNull()!!
+    assertTrue(failure.message!!.contains("超限")); assertEquals(committed, recovery.recover())
+    assertFalse(syncFailureMessage(failure as Exception, false).contains("可能已部分写入"))
+    assertFalse(io.github.vjoy233.vradio.data.HealthDomain.publishing)
+  }
 
-    // 旧屏障来自先前中断：本轮超限前未写入，旧屏障及轻更新阻断必须保留。
-    val marker = File(dir, "full-sync.pending")
-    marker.writeText("old-barrier")
-    val blocked = runCatching { SyncEngine(Gh(FakeHttp(mapOf(cnUrl to upstream)), 0), CheckStream(raw), dir).run(old) }.exceptionOrNull()!!
-    val message = syncFailureMessage(blocked as Exception, SyncBarrier.active(dir))
-    assertTrue(message.contains("未开始写入资产"))
-    assertTrue(message.contains("之前的同步屏障可能存在或状态无法确认"))
-    assertTrue(message.contains("之前的数据可能已部分写入"))
-    assertTrue(message.contains("重启应用以载入磁盘数据"))
-    assertTrue(message.contains("简单重试端内同步可能仍无法恢复"))
-    assertEquals("old-barrier", marker.readText())
-    assertEquals(old, File(dir, "radio.txt").readText())
-    assertEquals("old-stamp", File(dir, "stamp.json").readText())
-    val blockedLight = LightUpdate(Gh(FakeHttp(fullMap(meta = metaV1)), 0), dir)
-    assertNull(blockedLight.check("2026-10-01T00:00:00Z"))
-    SyncBarrier.finish(dir)
-    val withinDir = tmp.newFolder()
-    File(withinDir, "radio.txt").writeText(old)
-    val withinSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to radio(1310))), 0), CheckStream(raw), withinDir).run(old)
-    assertTrue(withinSync.ok)
-    assertEquals(cap, withinSync.addedCheck.size)
-    val sameSync = SyncEngine(Gh(FakeHttp(mapOf(cnUrl to old)), 0), CheckStream(raw), dir).run(old)
-    assertTrue(sameSync.ok)
-    assertTrue(sameSync.addedCheck.isEmpty())
+  @Test fun 无法解析的原始行不生成无法回绑的新增任务() = runBlocking {
+    val dir = tmp.newFolder()
+    val text = radioV2 + "三字段,http://bad/a,extra\r\n大写,HTTP://example.org/a\r\n"
+    val result = LightUpdate(Gh(FakeHttp(fullMap(radio = text)), 0), dir).applyForTest(radioV1)!!
+    assertEquals(setOf("台B", "台C"), result.addedCheck.toSet())
+    assertEquals(result.addedCheck.toSet(), io.github.vjoy233.vradio.sync.AddedCheckRecovery(dir).recover().items.map { it.name }.toSet())
   }
 
   @Test fun 合并不足下限旧屏障提示且保留() = runBlocking {

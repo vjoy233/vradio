@@ -50,6 +50,15 @@ assert.deepStrictEqual(S.normalize({...raw,items:[{...item,commit:'b'.repeat(40)
   assert.equal(successfulAbort, false, 'completed stages do not abort');
   const stalled = async (url, opts) => url.includes(broken) ? new Promise(() => {}) : fetcher(url, opts);
   assert.equal((await S.loadSnapshot(stalled,'snap',10)).length,1, 'stalled current falls back within independent deadline');
+  // 总预算：当代卡死时最多占用一半，上一代用剩余预算完成；指针卡死则整体按预算超时；不传预算仍是各阶段独立计时。
+  let t0 = Date.now();
+  assert.equal((await S.loadSnapshot(stalled,'snap',5000,200)).length, 1, 'total budget still reaches the fallback');
+  let spent = Date.now() - t0; assert(spent >= 90 && spent < 600, 'current generation spends at most half the budget: ' + spent + 'ms');
+  t0 = Date.now();
+  assert.deepStrictEqual(await S.loadSnapshot(async () => new Promise(() => {}),'snap',5000,120), []);
+  spent = Date.now() - t0; assert(spent >= 50 && spent < 500, 'stalled pointer exhausts its half of the budget: ' + spent + 'ms');
+  assert.equal((await S.loadSnapshot(fetcher,'snap',5000,200)).length, 1, 'a generous budget changes nothing');
+  assert.equal((await S.loadSnapshot(stalled,'snap',5000,0)).length, 0, 'a zero budget fails closed without fetching');
   let readCancelled = false, readAborted = false;
   const stalledRead = async (u,o) => u.includes(broken) ? {ok:true,headers:{get:k=>k==='content-type'?'application/json':null},body:{getReader:()=>({read:()=>new Promise(()=>{}),cancel:async()=>{readCancelled=true;}})}} : fetcher(u,o);
   const observed = (u,o) => { if (u.includes(broken)) o.signal.addEventListener('abort',()=>{readAborted=true;}); return stalledRead(u,o); };

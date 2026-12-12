@@ -6,19 +6,22 @@ const raw=P.build({commit:'a'.repeat(40),generatedAt:'2026-11-26T00:00:00.000Z',
 const sha=crypto.createHash('sha256').update(JSON.stringify(raw)+'\n').digest('hex');
 if (process.argv[2]==='crash') {
  const dir=process.argv[3], point=process.argv[4], write=fs.writeFileSync, rename=fs.renameSync;
- fs.writeFileSync=function(p,...args) { const result=write.call(fs,p,...args); if (path.basename(p)===point) process.exit(71); return result; };
+ fs.writeFileSync=function(p,...args) { const result=write.call(fs,p,...args); if (path.basename(p)===point || (point==='pointer-write' && /^\.current\.\d+\.[a-f0-9]{16}\.tmp$/.test(path.basename(p)))) process.exit(71); return result; };
  fs.renameSync=function(a,b) { const result=rename.call(fs,a,b); if (point==='generation-rename' && path.basename(b)===sha) process.exit(71); if (point==='pointer-rename' && path.basename(b)==='current.json') process.exit(71); return result; };
  P.publish(dir,raw); process.exit(0);
 }
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'vradio-publish-crash-'));
 try {
- for (const point of ['radio-discovery.json','manifest.json','generation-rename','pointer-rename']) {
+ for (const point of ['radio-discovery.json','manifest.json','generation-rename','pointer-write','pointer-rename']) {
   const dir=path.join(root,point); fs.mkdirSync(dir);
   const old=P.build({commit:'b'.repeat(40),generatedAt:'2026-11-26T00:00:00.000Z',items:[{name:'old',url:'https://example.com/old',ok:true,code:'OK'}]},[]);
   const oldSha=P.publish(dir,old), child=cp.spawnSync(process.execPath,[__filename,'crash',dir,point]);
   assert.strictEqual(child.status,71,point+': '+child.stderr);
+  // 硬退出绕过 finally：锁一定留在盘上，读者不受影响；下一次发布接管陈旧锁并清掉残留。
+  assert(fs.existsSync(path.join(dir,'.publish.lock')),point+' 留下锁');
   assert.strictEqual(P.load(dir).manifest.sha256,point==='pointer-rename'?sha:oldSha);
   assert.strictEqual(P.publish(dir,raw),sha); assert.strictEqual(P.load(dir).manifest.sha256,sha);
+  assert.deepStrictEqual(fs.readdirSync(dir).filter(f=>f.startsWith('.publish')||f.endsWith('.tmp')),[],point+' 重试后无残留无锁');
   // 指针提交后退出并重试也不得把 previous 从旧代改成自身。
   const pointer=JSON.parse(fs.readFileSync(path.join(dir,'current.json'),'utf8'));
   assert.strictEqual(pointer.previous,oldSha,point);

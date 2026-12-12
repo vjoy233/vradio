@@ -158,4 +158,5 @@ for (const f of ['backup-v2.json', 'backup-v3.json']) {
   assert.ok(g.cases.some(c => c.id === 'valid-utc-zero-millis' && c.accept));
   assert.ok(g.cases.some(c => c.id === 'invalid-empty-items' && !c.accept));
   assert.ok(g.cases.some(c => c.id === 'invalid-duplicate-url' && !c.accept));
-}console.log(`contract keys OK: ${expected.length}（web/server/android 三侧一致；excluded ${spec.excluded.length}）`);
+}
+console.log(`contract keys OK: ${expected.length}（web/server/android 三侧一致；excluded ${spec.excluded.length}）`);

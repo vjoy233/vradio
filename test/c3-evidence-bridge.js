@@ -90,7 +90,7 @@ assert.throws(() => B.convert([reports[0], reports[1], reports[0]], MAP, MAIN), 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vradio-c3-bridge-'));
 try {
   const write = (name, value) => { const f = path.join(root, name); fs.writeFileSync(f, typeof value === 'string' ? value : JSON.stringify(value)); return f; };
-  const files = [round('A', set, allOk(set)), round('B', set, allOk(set))].map((x, i) => write(i + '.json', x)), map = write('map.json', MAP), radio = write('radio.txt', MAIN), out = path.join(root, 'evidence.json'), list = path.join(root, 'list.md');
+  const files = [round('A', set, allOk(set)), round('B', set, allOk(set))].map((x, i) => write(i + '.json', x)), map = write('map.json', MAP), radio = write('radio.txt', MAIN), out = path.join(root, 'nested', 'evidence.json'), list = path.join(root, 'nested', 'list.md'); // 输出目录不存在时自动建
   const run = args => cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'tools/c3-rounds-to-evidence.js')].concat(args), { encoding: 'utf8', timeout: 15000 });
   let p = run(['--round', files[0], '--round', files[1], '--out', out, '--map', map, '--radio', radio, '--shortlist', list, '--per-category', '4']);
   assert.strictEqual(p.status, 0, p.stderr); const summary = JSON.parse(p.stdout);

@@ -61,7 +61,7 @@ function shortlist(evidence, reports, perCategory) {
   const table = rows => (single ? ['| # | 电台 | URL | 延迟 ms |', '|---|---|---|---|'] : ['| # | 电台 | URL | 第一轮 ms | 第二轮 ms |', '|---|---|---|---|---|'])
     .concat(rows.map((r, i) => `| ${i + 1} | ${esc(r.name)} | ${esc(r.url)} | ${r.latencyMs.slice(0, single ? 1 : 2).join(' | ')} |`)).join('\n');
   const slow = r => Math.max(...r.latencyMs.map(x => x || 0)), bySlow = (p, q) => slow(p) - slow(q) || (p.url < q.url ? -1 : p.url > q.url ? 1 : 0);
-  const out = ['# C3 试听初筛清单', '', `- 上游 commit：\`${evidence.commit}\`；测量脚本 commit：\`${evidence.scriptCommit}\``, `- 时间窗口：${evidence.rounds.map(r => r.window).join(' 与 ')}`,
+  const out = ['# C3 试听初筛清单', '', `- 上游 commit：\`${evidence.commit}\`；测量脚本 \`scriptCommit\`：\`${evidence.scriptCommit}\`（脚本文件的 git blob SHA）`, `- 时间窗口：${evidence.rounds.map(r => r.window).join(' 与 ')}`,
     single
       ? `- 规则：单轮初筛，目前只有一轮结果。每个分类列出该轮探活 OK 的候选，按延迟升序，每类至多 ${perCategory} 台；第二轮完成后以两轮均 OK 的清单为准。`
       : `- 规则：每个分类先列两轮均探活 OK 的候选，按两轮中较慢的延迟升序，每类至多 ${perCategory} 台；两轮均 OK 不足 ${MIN_PER_CATEGORY} 台的分类，另列仅一轮 OK 的候选。`, '',
@@ -97,21 +97,22 @@ function main(args) {
     if (opt.round.concat(opt.map, opt.radio).some(f => path.resolve(f) === path.resolve(opt.shortlist || ''))) fail('--shortlist 不得覆盖轮次报告、映射或主库');
     if (opt.out && opt.round.concat(opt.map, opt.radio, opt.shortlist || '').some(f => f && path.resolve(f) === path.resolve(opt.out))) fail('--out 不得覆盖轮次报告、映射、主库或清单');
     const read = (f, enc) => enc ? fs.readFileSync(f, enc) : fs.readFileSync(f), sha = b => crypto.createHash('sha256').update(b).digest('hex');
+    const write = (p, data) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, data); }; // 只在全部校验通过后才落盘
     const map = JSON.parse(read(opt.map, 'utf8'));
     for (const [k, v] of Object.entries(map)) if (k[0] !== '_' && !(typeof v === 'string' && v.trim()) && v !== null) fail('映射值必须是非空字符串或 null（不投放）: ' + k);
     const reports = opt.round.map(f => JSON.parse(read(f, 'utf8')));
     const { evidence, dropped } = assemble(reports, map, read(opt.radio, 'utf8'), opt.round.length);
     const sources = opt.round.map(f => ({ file: f, sha256: sha(read(f)) })).concat([{ file: opt.map, sha256: sha(read(opt.map)) }, { file: opt.radio, sha256: sha(read(opt.radio)) }]);
     if (single) {
-      fs.writeFileSync(opt.shortlist, shortlist(evidence, reports, opt.perCategory));
+      write(opt.shortlist, shortlist(evidence, reports, opt.perCategory));
       console.log(JSON.stringify({ mode: 'single-round-shortlist', decision: 'NO_GO', note: '单轮初筛只用于安排试听，不构成轮次证据', dropped, sources, shortlist: opt.shortlist }, null, 2));
       return 0;
     }
     const r = Evidence.evaluate(evidence), m = r.metrics || {};
     // 结构不过（如两轮时间窗口相同）说明合成或输入有问题：不落文件；算术 FAIL 属于测量结果，照常落档。
     if (r.structure !== 'VALID') fail('合成结果未通过证据结构检查：' + (r.errors || []).join('；'));
-    fs.writeFileSync(opt.out, JSON.stringify(evidence, null, 2) + '\n');
-    if (opt.shortlist) fs.writeFileSync(opt.shortlist, shortlist(evidence, reports, opt.perCategory));
+    write(opt.out, JSON.stringify(evidence, null, 2) + '\n');
+    if (opt.shortlist) write(opt.shortlist, shortlist(evidence, reports, opt.perCategory));
     console.log(JSON.stringify({ out: path.resolve(opt.out), evidenceSha256: sha(read(opt.out)), structure: r.structure, arithmetic: r.arithmetic, decision: r.decision, errors: r.errors, failures: r.failures,
       rounds: (m.rounds || []).map(x => ({ tested: x.tested, ok: x.ok, coverage: x.coverage, survival: x.survival })),
       merged: m.merged && { tested: m.merged.tested, survival: m.merged.survival, newOk: m.merged.newOk, bothRoundsNewOk: m.merged.bothRoundsNewOk, overlapRate: m.merged.overlapRate, p95: m.merged.p95, shortBody: m.merged.shortBody, network: m.merged.network, exceptions: m.merged.exceptions },

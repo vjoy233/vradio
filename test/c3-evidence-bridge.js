@@ -2,7 +2,7 @@
 // 两轮报告合成证据：只验证合成与拒绝路径；fixture 全为内存合成数据，不联网、不探活。
 const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), crypto = require('crypto');
 const B = require('../tools/c3-rounds-to-evidence'), E = require('../tools/c3-evidence');
-const commit = 'a'.repeat(40), script = 'b'.repeat(40);
+const commit = 'a'.repeat(40), script = 'b'.repeat(40), engine = 'e'.repeat(40);
 const MAIN = '华语音乐,#genre#\n甲,http://main.test/a\n乙,http://main.test/b\n';
 const MAP = { _note: '说明键不是流派', jazz: '爵士', rock: '摇滚', tiny: '小类', talk: null };
 const cand = (id, slug, extra) => Object.assign({ url: 'https://c.test/' + id, names: ['台 ' + id], slugs: [slug, 'all-stations'], logo: false, exactOverlap: false }, extra || {});
@@ -11,7 +11,7 @@ const allOk = candidates => Object.fromEntries(candidates.map(c => [c.url, 'OK']
 function round(window, candidates, codes, opt) {
   const results = [];
   for (const c of candidates) { const code = codes[c.url]; if (code === undefined) continue; results.push(code === 'EXCEPTION' ? Object.assign({}, c, { exception: 'boom' }) : Object.assign({}, c, { result: { ok: code === 'OK', code, why: '', latencyMs: opt && opt.latency ? opt.latency(c.url) : 100 } })); }
-  return Object.assign({ commit, scriptCommit: script, startedAt: window, candidates, results }, opt && opt.commit ? { commit: opt.commit } : null, opt && opt.scriptCommit ? { scriptCommit: opt.scriptCommit } : null);
+  return Object.assign({ commit, scriptCommit: script, engineBlob: engine, startedAt: window, candidates, results }, opt && opt.commit ? { commit: opt.commit } : null, opt && opt.scriptCommit ? { scriptCommit: opt.scriptCommit } : null, opt && opt.engineBlob ? { engineBlob: opt.engineBlob } : null);
 }
 const refusal = (reports, pattern) => assert.throws(() => B.convert(reports, MAP, MAIN), pattern);
 const jazz = Array.from({ length: 250 }, (_, i) => cand('j' + i, 'jazz')), rock = Array.from({ length: 20 }, (_, i) => cand('r' + i, 'rock')), set = jazz.concat(rock);
@@ -46,7 +46,9 @@ refusal([round('A', set, allOk(set))], /必须恰好提供两轮报告/);
 refusal([round('A', set, allOk(set)), round('B', set, allOk(set)), round('C', set, allOk(set))], /必须恰好提供两轮报告/);
 refusal([round('A', set, allOk(set), { commit: 'c'.repeat(40) }), round('B', set, allOk(set))], /上游 commit 不同/);
 refusal([round('A', set, allOk(set), { scriptCommit: 'd'.repeat(40) }), round('B', set, allOk(set))], /脚本 commit 不同/);
-refusal([Object.assign(round('A', set, allOk(set)), { scriptCommit: undefined }), round('B', set, allOk(set))], /缺 scriptCommit/); // C3 之前的 C2 报告不能充当轮次证据
+refusal([Object.assign(round('A', set, allOk(set)), { scriptCommit: undefined }), round('B', set, allOk(set))], /旧版测量脚本/); // C3 之前的 C2 报告不能充当轮次证据
+refusal([Object.assign(round('A', set, allOk(set)), { engineBlob: undefined }), round('B', set, allOk(set))], /engineBlob/); // 首次试跑的旧口径报告同样拒收
+refusal([round('A', set, allOk(set), { engineBlob: 'f'.repeat(40) }), round('B', set, allOk(set))], /脚本 commit 不同/); // 探活引擎变了也算换了脚本
 refusal([round('A', jazz, allOk(jazz)), round('B', set, allOk(set))], /候选集不同/);
 const stray = round('B', set, allOk(set)); stray.results.push({ url: 'https://c.test/zzz', result: { code: 'OK', latencyMs: 1 } });
 refusal([round('A', set, allOk(set)), stray], /不属候选/);
@@ -77,6 +79,13 @@ const tinySection = section('小类');
 assert(md.includes('## 小类（候选 3，两轮均 OK 2）') && tinySection.includes('仅一轮 OK')); assert(tinySection.includes('https://c.test/p3 | 300 | - |'), '缺失轮次的延迟记 -');
 assert(!md.includes('NaN') && !md.includes('undefined'));
 
+// 单轮初筛：只出清单，不构成证据；延迟单列；每轮都 OK 即入选。
+const single = B.assemble([reports[0]], MAP, MAIN, 1), singleMd = B.shortlist(single.evidence, [reports[0]], 4);
+assert(singleMd.includes('单轮初筛') && singleMd.includes('## 摇滚（候选 23，本轮 OK 23）') && singleMd.includes('| # | 电台 | URL | 延迟 ms |'));
+assert(singleMd.includes('https://c.test/f1 | 10 |') && !singleMd.includes('仅一轮 OK') && !singleMd.includes('undefined'));
+assert.throws(() => B.assemble([reports[0]], MAP, MAIN, 2), /必须恰好提供两轮报告/);
+assert.throws(() => B.convert([reports[0], reports[1], reports[0]], MAP, MAIN), /必须恰好提供两轮报告/);
+
 // CLI：只写 --out/--shortlist；拒绝覆盖输入；结构不过不落文件；用法错误退出 2；映射非法退出 1。
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vradio-c3-bridge-'));
 try {
@@ -96,5 +105,12 @@ try {
   p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'z.json'), '--map', map, '--radio', radio, '--per-category', '0']); assert.strictEqual(p.status, 2);
   assert(!['x.json', 'y.json', 'z.json'].some(f => fs.existsSync(path.join(root, f))), '被拒绝的调用不得留下输出文件');
   assert.strictEqual(JSON.parse(fs.readFileSync(files[0], 'utf8')).startedAt, 'A', '不得改写输入报告');
+  // 单轮：只许出清单；带 --out、不带 --shortlist、清单路径撞上输入都拒绝。
+  p = run(['--round', files[0], '--shortlist', path.join(root, 'one.md'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 0, p.stderr);
+  assert.strictEqual(JSON.parse(p.stdout).mode, 'single-round-shortlist'); assert.strictEqual(JSON.parse(p.stdout).decision, 'NO_GO'); assert(fs.readFileSync(path.join(root, 'one.md'), 'utf8').includes('单轮初筛'));
+  p = run(['--round', files[0], '--out', path.join(root, 's.json'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 2);
+  p = run(['--round', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 2);
+  p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'e2.json'), '--shortlist', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /不得覆盖/);
+  assert(!['s.json', 'e2.json'].some(f => fs.existsSync(path.join(root, f))));
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 console.log('c3-evidence-bridge: two-round assembly, refusals and shortlist passed');

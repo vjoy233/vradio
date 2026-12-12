@@ -23,8 +23,9 @@ function cliFixture() {
   const success=invoke(); assert.strictEqual(success.status,0,success.stderr); const result=JSON.parse(success.stdout); const report=JSON.parse(fs.readFileSync(path.join(result.directory,'report.json'),'utf8'));
   assert.strictEqual(report.upstreamError,null); assert.strictEqual(report.summary.ok,1); assert.strictEqual(report.files.length,1); assert.strictEqual(report.results[0].url,'http://fixture.invalid/stream'); assert.ok(fs.readFileSync(path.join(result.directory,'report.md'),'utf8').includes('上游错误: 无'));
   // C3 两轮复测的脚本身份与佐证：离线环境下出口/代理态读不到只记录，不判负。
-  assert.strictEqual(report.scriptCommit,'c'.repeat(40)); assert.strictEqual(report.headSha,'c'.repeat(40)); assert.deepStrictEqual(report.scriptPaths,['tools/measure-recommended-radio.js','update-sources.js']); assert.deepStrictEqual(report.probeSettings,{limit:1,seconds:1,concurrency:4});
-  assert.strictEqual(result.scriptCommit,'c'.repeat(40)); assert.strictEqual(report.environment.egress.length,2); assert(report.environment.egress.every(e=>e.error)); if(process.platform==='win32') assert.strictEqual(report.environment.systemProxy.winhttpDirect,null); // 读不到 = 未知，不冒充「直连」
+  // 脚本身份 = 脚本与探活引擎各自的 git blob SHA；headSha 另记，仓库多出别的提交不影响两轮比对。
+  assert.strictEqual(report.scriptCommit,'e'.repeat(40)); assert.strictEqual(report.engineBlob,'e'.repeat(40)); assert.strictEqual(report.headSha,'c'.repeat(40)); assert.deepStrictEqual(report.scriptPaths,['tools/measure-recommended-radio.js','update-sources.js']); assert.deepStrictEqual(report.probeSettings,{limit:1,seconds:1,concurrency:4});
+  assert.strictEqual(result.scriptCommit,'e'.repeat(40)); assert.strictEqual(report.environment.egress.length,2); assert(report.environment.egress.every(e=>e.error)); if(process.platform==='win32') assert.strictEqual(report.environment.systemProxy.winhttpDirect,null); // 读不到 = 未知，不冒充「直连」
   // 上限从 300 放开到 5000：全量复测才跑得满候选；越界仍拒。
   const lifted=invoke(['--limit','5000','--seconds','1']); assert.strictEqual(lifted.status,0,lifted.stderr);
   const count=dirs(), bound=invoke(['--limit','5001','--seconds','1']); assert.strictEqual(bound.status,1); assert.match(bound.stderr,/用法/); assert.strictEqual(dirs(),count);

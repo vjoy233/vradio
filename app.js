@@ -2254,6 +2254,7 @@ const App = {
      关时隐藏）。纯本地派生——buildDiscovery 数据注入（质量摘要/健康/最近/radio-meta/revives 全本地），不联网、
      不改主列表排序；点击行统一 startPlay→Player.play（不复制播放决策）。 ---------- */
   dscOpener: null,
+  discoverySidecar: null,
   async openDiscovery() {
     this.dscOpener = document.activeElement;
     $('discovery').hidden = false;
@@ -2264,7 +2265,16 @@ const App = {
       const meta = await this.loadMeta(main);
       if (epoch === this.metaEpoch && main === this.metaMain) this.metaCache = meta;
     }
-    if (!$('discovery').hidden) this.renderDiscovery();
+    // 快照哈希仅证明一致性，尚无可信发布与证据链；即使开发开关开启也不得消费候选。
+    const trustedC3Release = false;
+    if (trustedC3Release && FEATURES.discoverySidecar && !this.discoverySidecar && window.DiscoverySidecar) {
+      const rows = await DiscoverySidecar.loadSnapshot((u, opts) => fetch(u, opts), 'discovery-snapshots');
+      if (rows.length) this.discoverySidecar = rows;
+    }
+    if (!$('discovery').hidden) {
+      this.renderDiscovery();
+      if (trustedC3Release && FEATURES.discoverySidecar && this.discoverySidecar && this.discoverySidecar.length) this.renderDiscoverySidecar();
+    }
   },
   async loadMeta(main) { // 缺 crypto/manifest、批次混态或时序竞争均保守不展示公共来源
     if (!location.protocol.startsWith('http') || typeof main !== 'string') return null;
@@ -2293,6 +2303,38 @@ const App = {
     if (!entry || !entry.u.length) return null;
     const matches = this.state.stations.filter(s => s.u.some(u => entry.u.includes(u)));
     return matches.find(s => keyOf(s) === entry.k) || matches[0] || null;
+  },
+  renderDiscoverySidecar() {
+    const host = $('discBody'); if (!host) return;
+    const rows = this.discoverySidecar || [];
+    const html = '<div class="dsec"><b>精选候选（需手动加入）</b><span class="srcs">独立来源，来源信息仅格式校验，未验证真实性</span></div>' + rows.slice(0, 300).map((r, i) => `<button type="button" class="btn mbtn discrow" data-sidecar="${i}"><span class="dn">${this.esc(r.name)}</span><span class="badge">${this.esc(r.genre || '精选')}</span><span class="srcs">探活并加入个人电台</span></button>`).join('');
+    host.insertAdjacentHTML('beforeend', html);
+    host.querySelectorAll('[data-sidecar]').forEach(b => b.onclick = () => this.addDiscoveryStation(rows[+b.dataset.sidecar]));
+  },
+  async addDiscoveryStation(r) {
+    let u;
+    try { u = new URL(r && r.url); } catch (_) { return; }
+    // 仅作前端纵深校验；后端 safeTarget + guardLookup 仍是 SSRF/DNS rebinding 的安全边界。
+    if (!r || !/^https?:$/.test(u.protocol) || !u.hostname || /^(localhost|.*\.local)$/i.test(u.hostname) || /^(127\.|10\.|192\.168\.|169\.254\.)/.test(u.hostname) || !confirm(`将「${r.name}」加入个人电台并先探活？`)) return;
+    if (!location.protocol.startsWith('http')) { $('status').textContent = 'file:// 无法写入个人电台，请使用 npm start'; return; }
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); }, 8000);
+    try {
+      const q = await fetch('/api/mystation', {method:'POST', headers:{'Content-Type':'application/json'}, signal: ctl && ctl.signal, body:JSON.stringify({n:r.name,u:r.url,c:'精选'})});
+      const ct = String(q.headers && q.headers.get ? q.headers.get('content-type') || '' : '').toLowerCase();
+      const len = Number(q.headers && q.headers.get ? q.headers.get('content-length') || 0 : 0);
+      if (len > 8192 || (ct && !ct.includes('application/json'))) throw Error('bad response');
+      let text = '', reader = q.body && q.body.getReader ? q.body.getReader() : null;
+      if (!reader) throw Error('stream unavailable');
+      let total = 0; const decoder = new TextDecoder('utf-8', {fatal:true});
+      for (;;) { const part = await reader.read(); if (part.done) break; total += part.value.byteLength; if (total > 8192) { try { await reader.cancel(); } catch (_) {} throw Error('large response'); } text += decoder.decode(part.value, {stream:true}); }
+      text += decoder.decode();
+      const res = JSON.parse(text);
+      if (!res || typeof res.ok !== 'boolean') throw Error('invalid response');
+      $('status').textContent = res && res.ok ? `已加入个人电台：${r.name}` : '加入失败：探活未通过或服务不可用';
+      if (res && res.ok) this.reloadMain();
+    } catch (_) { $('status').textContent = '请求结果未知，服务端可能已加入；请稍后刷新个人电台确认后再重试'; try { await this.reloadMain(); } catch (_) {} }
+    finally { clearTimeout(timer); }
   },
   renderDiscovery() {
     // 卡片快照保留全源：换代后仅按 URL 回绑，避免同名换源误认。

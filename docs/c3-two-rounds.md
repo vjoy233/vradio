@@ -1,0 +1,49 @@
+# C3 两轮复测：预登记与操作手册
+
+阈值与人工门见 [c3-recommended-radio-gate-2026-11.md](c3-recommended-radio-gate-2026-11.md)，算术口径见 [c3-offline-evidence.md](c3-offline-evidence.md)，放行进度在 issue #138。本页只规定「怎么跑出可复核的两轮证据」。跑完不等于放行：`tools/c3-evidence.js` 的 `decision` 恒为 `NO_GO`，算术通过只说明自报数据的结构和算术达标。
+
+## 预登记
+
+为避免事后挑样本，下列各项在第一轮之前写定。任何一项要改，两轮都重跑。
+
+| 项 | 固定值 |
+|---|---|
+| 上游 commit | `2e447de2b77134821205ffbf0cabd6b6b65ef0ae`（冻结时上游最新提交，2026-12-11）。C2 钉的 `27dd873…` 已落后两周，上游每日自动更新，故不沿用 |
+| 候选全集 | 该 commit 下 `playlists/*.m3u` 的全部去重 URL，不截断（17 个文件，470 个 URL，与主库精确重叠 13 个）。`all-stations` 是聚合清单，不计为流派 |
+| 测量脚本 | `tools/measure-recommended-radio.js` 与探活引擎 `update-sources.js` 同一提交；任一文件有未提交改动时脚本拒跑 |
+| 探测参数 | 4 并发、`--limit 5000`、`--seconds 1200`（截止只阻止启动新请求，已发请求按默认超时收尾） |
+| 主库 | 两轮与合成使用同一提交的 `radio.txt`。转换器会逐个核对重叠标记，主库对不上就拒绝合成 |
+| 分类映射 | `docs/c3-category-map.json`，目前是草案。映射不影响测量，只影响算术分母；负责人应在看到结果前确认，看过结果后再调整须在 issue #138 记录理由 |
+| 时间窗口 | 第一轮：2026-12-12 上午（UTC+8）。第二轮：与第一轮间隔至少 48 小时，且处于不同时段（第一轮在上午，第二轮安排在晚间） |
+| 阈值 | 门禁文档「C3 推荐接受阈值」第 1–5 条，不改；不得缩小样本范围或把未测 URL 计入成败 |
+
+## 操作步骤
+
+两轮与合成都从**同一提交**的检出运行，否则 `scriptCommit` 对不上，转换器会拒绝。
+
+1. 第一轮：
+
+   ```bash
+   node tools/measure-recommended-radio.js --commit 2e447de2b77134821205ffbf0cabd6b6b65ef0ae --limit 5000 --seconds 1200
+   ```
+
+   报告落在 `docs/test-reports/recommended-radio/<起始时间>/report.{json,md}`，连同 `scriptCommit`、出口与代理态佐证一起提交。
+2. 第二轮：到了预定窗口，在同一提交上原样重跑第 1 步的命令。
+3. 合成并检查：
+
+   ```bash
+   node tools/c3-rounds-to-evidence.js \
+     --round docs/test-reports/recommended-radio/<第一轮>/report.json \
+     --round docs/test-reports/recommended-radio/<第二轮>/report.json \
+     --out docs/test-reports/c3-evidence/<日期>/evidence.json \
+     --shortlist docs/test-reports/c3-evidence/<日期>/listening-shortlist.md
+   ```
+
+   输出里的 `arithmetic` 是算术结论，`failures` 列出没过的门，`decision` 仍是 `NO_GO`。可以另跑 `node tools/c3-evidence.js <evidence.json>` 独立复核；它的退出码 0 只表示算术通过。
+4. 真人试听：按 `listening-shortlist.md` 试听，结果记入 issue #138。探活 OK 不证明可听、内容匹配或版权/品牌无风险。
+
+## 各工具的边界
+
+- 测量器只经 `gh api` 读取固定 commit 的上游（并校验 LICENSE 为 CC0-1.0），逐个 `checkDetail`。它记录的出口与代理态只是佐证，不证明国内直连，也不证明每个目标路径没有透明代理或 VPN。
+- 转换器只读报告、映射与主库，只写 `--out` / `--shortlist`。两轮的 commit、`scriptCommit`、候选集或流派不一致，候选不符合 sidecar 契约，主库与测量时不一致，都整体拒绝。映射为 `null` 的流派不进候选也不进分母，但会单独计数输出，防止借剔除小类抬高存活率。
+- 试听清单每个分类先列两轮均 OK 的候选（按两轮中较慢的延迟升序）；两轮均 OK 不足 3 台的分类另列仅一轮 OK 的候选，是否补听由负责人决定。

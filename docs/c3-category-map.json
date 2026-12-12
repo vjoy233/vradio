@@ -1,0 +1,19 @@
+{
+  "_note": "草案：上游流派 slug 到 sidecar genre（中文分类）的映射，待负责人确认（issue #138 待拍板事项 2）。null = 不投放。门禁要求每个拟投放分类不少于 20 个候选，所以小样本流派并入相邻大类；all-stations 是上游聚合清单，不计为流派。看过两轮结果后再调整映射，须在 issue #138 记录理由。",
+  "global-independent-online-communities": "独立·网络电台",
+  "experimental-nerdy-scanners": "独立·网络电台",
+  "electronic": "电子",
+  "jazz-blues": "古典·爵士",
+  "classical-opera": "古典·爵士",
+  "ambient-lo-fi-chill": "氛围·Lo-fi",
+  "funk-soul-hip-hop-disco": "放克·灵魂·嘻哈",
+  "video-game-chiptune-soundtracks": "游戏·芯片音乐",
+  "campus-public-radio": "校园·公共电台",
+  "news-spoken-word": "校园·公共电台",
+  "rock-indie-alternative-country-folk": "摇滚·金属",
+  "metal-heavy": "摇滚·金属",
+  "decades-oldies-nostalgia": "怀旧·老歌",
+  "christmas-holiday": "怀旧·老歌",
+  "world-regional": "世界·雷鬼",
+  "reggae-dub": "世界·雷鬼"
+}

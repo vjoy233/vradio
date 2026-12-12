@@ -14,15 +14,25 @@ function cliFixture() {
  const responses={}; responses[base+'LICENSE'+suffix]={path:'LICENSE',sha:'license-sha',content:contents('Creative Commons Legal Code\nCC0 1.0 Universal\n')};
  responses[base+'playlists'+suffix]=[{type:'file',name:'jazz.m3u',path:'playlists/jazz.m3u',sha:'list-sha'}];
  responses[base+'playlists/jazz.m3u'+suffix]={encoding:'base64',content:contents('#EXTM3U\n#EXTINF:-1,Fixture\nhttp://fixture.invalid/stream\n')};
- const probes={'http://fixture.invalid/stream':{ok:true,code:'OK',why:'',latencyMs:1}};
- const fixture=path.join(root,'fixture.json');
- const invoke=()=>cp.spawnSync(process.execPath,['--require',path.join(root,'test/harness/c2-offline-preload.js'),path.join(root,'tools/measure-recommended-radio.js'),'--commit',commit,'--limit','1','--seconds','1'],{cwd:root,env:Object.assign({},process.env,{C2_FIXTURE:fixture}),encoding:'utf8',timeout:15000});
+ let probes={'http://fixture.invalid/stream':{ok:true,code:'OK',why:'',latencyMs:1}}, git={head:'c'.repeat(40),status:''};
+ const fixture=path.join(root,'fixture.json'), save=()=>fs.writeFileSync(fixture,JSON.stringify({responses,probes,git}));
+ const reportsDir=path.join(root,'docs/test-reports/recommended-radio'), dirs=()=>fs.existsSync(reportsDir)?fs.readdirSync(reportsDir).length:0;
+ const invoke=extra=>cp.spawnSync(process.execPath,['--require',path.join(root,'test/harness/c2-offline-preload.js'),path.join(root,'tools/measure-recommended-radio.js'),'--commit',commit].concat(extra||['--limit','1','--seconds','1']),{cwd:root,env:Object.assign({},process.env,{C2_FIXTURE:fixture}),encoding:'utf8',timeout:15000});
  try {
-  fs.writeFileSync(fixture,JSON.stringify({responses,probes}));
+  save();
   const success=invoke(); assert.strictEqual(success.status,0,success.stderr); const result=JSON.parse(success.stdout); const report=JSON.parse(fs.readFileSync(path.join(result.directory,'report.json'),'utf8'));
   assert.strictEqual(report.upstreamError,null); assert.strictEqual(report.summary.ok,1); assert.strictEqual(report.files.length,1); assert.strictEqual(report.results[0].url,'http://fixture.invalid/stream'); assert.ok(fs.readFileSync(path.join(result.directory,'report.md'),'utf8').includes('上游错误: 无'));
+  // C3 两轮复测的脚本身份与佐证：离线环境下出口/代理态读不到只记录，不判负。
+  assert.strictEqual(report.scriptCommit,'c'.repeat(40)); assert.strictEqual(report.headSha,'c'.repeat(40)); assert.deepStrictEqual(report.scriptPaths,['tools/measure-recommended-radio.js','update-sources.js']); assert.deepStrictEqual(report.probeSettings,{limit:1,seconds:1,concurrency:4});
+  assert.strictEqual(result.scriptCommit,'c'.repeat(40)); assert.strictEqual(report.environment.egress.length,2); assert(report.environment.egress.every(e=>e.error)); if(process.platform==='win32') assert.strictEqual(report.environment.systemProxy.winhttpDirect,null); // 读不到 = 未知，不冒充「直连」
+  // 上限从 300 放开到 5000：全量复测才跑得满候选；越界仍拒。
+  const lifted=invoke(['--limit','5000','--seconds','1']); assert.strictEqual(lifted.status,0,lifted.stderr);
+  const count=dirs(), bound=invoke(['--limit','5001','--seconds','1']); assert.strictEqual(bound.status,1); assert.match(bound.stderr,/用法/); assert.strictEqual(dirs(),count);
+  // 脚本或探活引擎未提交：先于任何上游读取拒跑，不留报告。
+  const license=base+'LICENSE'+suffix, keep=responses[license]; delete responses[license]; git.status=' M update-sources.js'; save();
+  const dirty=invoke(); assert.strictEqual(dirty.status,1); assert.match(dirty.stderr,/scriptCommit 不可复核/); assert.strictEqual(dirs(),count); responses[license]=keep; git.status='';
   assert.deepStrictEqual(snapshot(),before,'成功 CLI 不得改写保护文件');
-  responses[base+'playlists/jazz.m3u'+suffix]={error:'fixture upstream failure'}; fs.writeFileSync(fixture,JSON.stringify({responses,probes:{}}));
+  responses[base+'playlists/jazz.m3u'+suffix]={error:'fixture upstream failure'}; probes={}; save();
   const failed=invoke(); assert.strictEqual(failed.status,1,failed.stderr); const failResult=JSON.parse(failed.stdout); assert.notStrictEqual(failResult.directory,result.directory); const failReport=JSON.parse(fs.readFileSync(path.join(failResult.directory,'report.json'),'utf8'));
   assert.match(failReport.upstreamError,/fixture upstream failure/); assert.strictEqual(failReport.results.length,0); assert.strictEqual(failReport.summary.tested,0); assert.ok(fs.readFileSync(path.join(failResult.directory,'report.md'),'utf8').includes('fixture upstream failure'));
   assert.deepStrictEqual(snapshot(),before,'失败 CLI 不得改写保护文件');

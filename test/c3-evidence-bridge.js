@@ -1,0 +1,100 @@
+'use strict';
+// 两轮报告合成证据：只验证合成与拒绝路径；fixture 全为内存合成数据，不联网、不探活。
+const assert = require('assert'), fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process'), crypto = require('crypto');
+const B = require('../tools/c3-rounds-to-evidence'), E = require('../tools/c3-evidence');
+const commit = 'a'.repeat(40), script = 'b'.repeat(40);
+const MAIN = '华语音乐,#genre#\n甲,http://main.test/a\n乙,http://main.test/b\n';
+const MAP = { _note: '说明键不是流派', jazz: '爵士', rock: '摇滚', tiny: '小类', talk: null };
+const cand = (id, slug, extra) => Object.assign({ url: 'https://c.test/' + id, names: ['台 ' + id], slugs: [slug, 'all-stations'], logo: false, exactOverlap: false }, extra || {});
+const allOk = candidates => Object.fromEntries(candidates.map(c => [c.url, 'OK']));
+// codes：URL → 诊断 code；缺省即未测，不产生结果行
+function round(window, candidates, codes, opt) {
+  const results = [];
+  for (const c of candidates) { const code = codes[c.url]; if (code === undefined) continue; results.push(code === 'EXCEPTION' ? Object.assign({}, c, { exception: 'boom' }) : Object.assign({}, c, { result: { ok: code === 'OK', code, why: '', latencyMs: opt && opt.latency ? opt.latency(c.url) : 100 } })); }
+  return Object.assign({ commit, scriptCommit: script, startedAt: window, candidates, results }, opt && opt.commit ? { commit: opt.commit } : null, opt && opt.scriptCommit ? { scriptCommit: opt.scriptCommit } : null);
+}
+const refusal = (reports, pattern) => assert.throws(() => B.convert(reports, MAP, MAIN), pattern);
+const jazz = Array.from({ length: 250 }, (_, i) => cand('j' + i, 'jazz')), rock = Array.from({ length: 20 }, (_, i) => cand('r' + i, 'rock')), set = jazz.concat(rock);
+
+// 250 + 20 个候选两轮全 OK：结构与算术通过，decision 仍是 NO_GO。
+let out = B.convert([round('2026-12-12T02:00:00.000Z', set, allOk(set)), round('2026-12-14T12:00:00.000Z', set, allOk(set))], MAP, MAIN), ev = out.evidence, r = E.evaluate(ev);
+assert.strictEqual(ev.version, 1); assert.strictEqual(ev.commit, commit); assert.strictEqual(ev.scriptCommit, script); assert.deepStrictEqual(ev.mainUrls, ['http://main.test/a', 'http://main.test/b']);
+assert.strictEqual(ev.candidates.length, 270); assert.deepStrictEqual(ev.releaseCategories.sort(), ['摇滚', '爵士']); assert.deepStrictEqual(out.dropped, {});
+assert.deepStrictEqual(ev.candidates[0], { url: 'https://c.test/j0', category: '爵士' }); // all-stations 聚合清单不计为流派
+assert.deepStrictEqual(ev.rounds.map(x => x.window), ['2026-12-12T02:00:00.000Z', '2026-12-14T12:00:00.000Z']); assert(ev.rounds.every(x => x.commit === commit && x.scriptCommit === script && x.results.length === 270));
+assert.deepStrictEqual(ev.rounds[0].results[0], { url: 'https://c.test/j0', code: 'OK', latencyMs: 100 });
+assert.strictEqual(r.structure, 'VALID'); assert.strictEqual(r.arithmetic, 'PASS'); assert.strictEqual(r.decision, 'NO_GO'); assert.strictEqual(r.metrics.merged.newOk, 270);
+
+// 未测留在覆盖分母；主库台按 exactOverlap 计入重叠、不算新增。
+const inMain = cand('m1', 'jazz', { url: 'http://main.test/a', exactOverlap: true }), withMain = set.concat(inMain);
+out = B.convert([round('A', withMain, Object.assign(allOk(withMain), { 'https://c.test/j0': undefined })), round('B', withMain, allOk(withMain))], MAP, MAIN); r = E.evaluate(out.evidence);
+assert.strictEqual(out.evidence.candidates.length, 271); assert.deepStrictEqual(r.metrics.rounds.map(x => x.tested), [270, 271]);
+assert.strictEqual(r.metrics.merged.overlap, 1); assert.strictEqual(r.metrics.merged.newOk, 270); assert.strictEqual(r.arithmetic, 'PASS');
+
+// 映射为 null = 明确不投放：不进候选也不进分母，计数留档供复核。
+const talk = Array.from({ length: 5 }, (_, i) => cand('t' + i, 'talk')), withTalk = jazz.concat(talk);
+out = B.convert([round('A', withTalk, allOk(withTalk)), round('B', withTalk, Object.assign(allOk(withTalk), { 'https://c.test/t2': 'NETWORK' }))], MAP, MAIN);
+assert(!out.evidence.candidates.some(c => c.url.includes('/t'))); assert.deepStrictEqual(out.dropped, { talk: { candidates: 5, ok: [5, 4] } }); assert(out.evidence.rounds.every(x => x.results.length === 250));
+
+// 程序异常映射为 EXCEPTION、延迟记 0；出现即算术失败。
+out = B.convert([round('A', set, Object.assign(allOk(set), { 'https://c.test/j2': 'EXCEPTION' })), round('B', set, allOk(set))], MAP, MAIN);
+assert.deepStrictEqual(out.evidence.rounds[0].results.find(x => x.url === 'https://c.test/j2'), { url: 'https://c.test/j2', code: 'EXCEPTION', latencyMs: 0 });
+assert(E.evaluate(out.evidence).failures.includes('存在程序异常'));
+
+// 拒绝路径：任何一处不自洽都整体拒绝，不悄悄降级。
+refusal([round('A', set, allOk(set))], /必须恰好提供两轮报告/);
+refusal([round('A', set, allOk(set)), round('B', set, allOk(set)), round('C', set, allOk(set))], /必须恰好提供两轮报告/);
+refusal([round('A', set, allOk(set), { commit: 'c'.repeat(40) }), round('B', set, allOk(set))], /上游 commit 不同/);
+refusal([round('A', set, allOk(set), { scriptCommit: 'd'.repeat(40) }), round('B', set, allOk(set))], /脚本 commit 不同/);
+refusal([Object.assign(round('A', set, allOk(set)), { scriptCommit: undefined }), round('B', set, allOk(set))], /缺 scriptCommit/); // C3 之前的 C2 报告不能充当轮次证据
+refusal([round('A', jazz, allOk(jazz)), round('B', set, allOk(set))], /候选集不同/);
+const stray = round('B', set, allOk(set)); stray.results.push({ url: 'https://c.test/zzz', result: { code: 'OK', latencyMs: 1 } });
+refusal([round('A', set, allOk(set)), stray], /不属候选/);
+const dup = round('B', set, allOk(set)); dup.results.push(dup.results[0]);
+refusal([round('A', set, allOk(set)), dup], /结果重复/);
+const badCode = round('B', set, allOk(set)); badCode.results[0].result.code = 'HTML_PAGE';
+refusal([round('A', set, allOk(set)), badCode], /结果无效/);
+const one = extra => [round('A', [extra], allOk([extra])), round('B', [extra], allOk([extra]))];
+refusal(one(cand('x1', 'blues')), /映射缺少流派: blues/);
+refusal(one(cand('x1', 'jazz', { slugs: ['jazz', 'rock'] })), /人工指定主分类/);
+refusal(one(cand('x1', 'jazz', { slugs: ['all-stations'] })), /人工指定主分类/);
+refusal(one(cand('x1', 'jazz', { exactOverlap: true })), /请使用测量时的主库/);
+refusal(one(cand('x1', 'jazz', { names: ['x'.repeat(201)] })), /不符合 sidecar 契约/);
+refusal(one(cand('x1', 'jazz', { url: 'https://u:p@c.test/x' })), /不符合 sidecar 契约/);
+
+// 试听初筛：两轮均 OK 按较慢延迟升序、竖线转义；不足 3 台的分类另列仅一轮 OK 的候选。
+const fast = cand('f1', 'rock', { names: ['A|B'] }), slow = cand('s1', 'rock'), only = cand('o1', 'rock'), tiny = ['p1', 'p2', 'p3'].map(id => cand(id, 'tiny'));
+const list = set.concat(fast, slow, only, tiny), latency = url => ({ 'https://c.test/f1': 10, 'https://c.test/s1': 900, 'https://c.test/o1': 5 })[url] || 300;
+const reports = [round('A', list, allOk(list), { latency }), round('B', list, Object.assign(allOk(list), { 'https://c.test/o1': 'NETWORK', 'https://c.test/p3': undefined }), { latency })]; // o1 第二轮失败、p3 第二轮未测
+out = B.convert(reports, MAP, MAIN);
+const md = B.shortlist(out.evidence, reports, 4), section = name => { const start = md.indexOf('## ' + name), end = md.indexOf('\n## ', start + 1); return md.slice(start, end === -1 ? undefined : end); };
+const rows = text => text.split('\n').filter(l => /^\| \d+ \|/.test(l));
+const rockSection = section('摇滚'), rockRows = rows(rockSection);
+assert(md.includes('## 摇滚（候选 23，两轮均 OK 22）')); assert(rockSection.includes('A\\|B'));
+assert.deepStrictEqual(rockRows.map(l => (l.match(/https:\/\/c\.test\/(\w+)/) || [])[1]), ['f1', 'r0', 'r1', 'r10'], '较慢延迟升序、同延迟按 URL、受每类上限约束');
+assert(!rockSection.includes('/s1') && !rockSection.includes('/o1'), '两轮均 OK 已足 3 台时不列仅一轮 OK 的候选');
+const tinySection = section('小类');
+assert(md.includes('## 小类（候选 3，两轮均 OK 2）') && tinySection.includes('仅一轮 OK')); assert(tinySection.includes('https://c.test/p3 | 300 | - |'), '缺失轮次的延迟记 -');
+assert(!md.includes('NaN') && !md.includes('undefined'));
+
+// CLI：只写 --out/--shortlist；拒绝覆盖输入；结构不过不落文件；用法错误退出 2；映射非法退出 1。
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vradio-c3-bridge-'));
+try {
+  const write = (name, value) => { const f = path.join(root, name); fs.writeFileSync(f, typeof value === 'string' ? value : JSON.stringify(value)); return f; };
+  const files = [round('A', set, allOk(set)), round('B', set, allOk(set))].map((x, i) => write(i + '.json', x)), map = write('map.json', MAP), radio = write('radio.txt', MAIN), out = path.join(root, 'evidence.json'), list = path.join(root, 'list.md');
+  const run = args => cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'tools/c3-rounds-to-evidence.js')].concat(args), { encoding: 'utf8', timeout: 15000 });
+  let p = run(['--round', files[0], '--round', files[1], '--out', out, '--map', map, '--radio', radio, '--shortlist', list, '--per-category', '4']);
+  assert.strictEqual(p.status, 0, p.stderr); const summary = JSON.parse(p.stdout);
+  assert.strictEqual(summary.structure, 'VALID'); assert.strictEqual(summary.arithmetic, 'PASS'); assert.strictEqual(summary.decision, 'NO_GO'); assert.strictEqual(summary.sources.length, 4);
+  const bytes = fs.readFileSync(out);
+  assert.strictEqual(summary.evidenceSha256, crypto.createHash('sha256').update(bytes).digest('hex')); assert.strictEqual(E.evaluate(JSON.parse(bytes.toString('utf8'))).structure, 'VALID');
+  assert(fs.readFileSync(list, 'utf8').includes('## 爵士（候选 250，两轮均 OK 250）'));
+  p = run(['--round', files[0], '--round', files[1], '--out', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /不得覆盖/);
+  p = run(['--round', files[0], '--round', files[0], '--out', path.join(root, 'x.json'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /两个时间窗口相同/); // 同一份报告充当两轮
+  p = run(['--round', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 2); assert.match(p.stderr, /用法/);
+  p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'y.json'), '--map', write('bad.json', Object.assign({}, MAP, { rock: 7 })), '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /映射值必须/);
+  p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'z.json'), '--map', map, '--radio', radio, '--per-category', '0']); assert.strictEqual(p.status, 2);
+  assert(!['x.json', 'y.json', 'z.json'].some(f => fs.existsSync(path.join(root, f))), '被拒绝的调用不得留下输出文件');
+  assert.strictEqual(JSON.parse(fs.readFileSync(files[0], 'utf8')).startedAt, 'A', '不得改写输入报告');
+} finally { fs.rmSync(root, { recursive: true, force: true }); }
+console.log('c3-evidence-bridge: two-round assembly, refusals and shortlist passed');

@@ -130,6 +130,10 @@ async function run(chromium) {
   const check = (name, ok) => { assert(ok, name); report.assertions.push(name); console.log('  ✓', name); };
   const note = t => report.notes.push(t);
   const waitBoot = page => page.waitForFunction(() => typeof App !== 'undefined' && App.state.stations.length > 50, null, { timeout: 20000 });
+  // R 段专用缝：屏蔽 boot+4s 的首启基线常驻 toast（app.js boot → Sync.bootQuiet → baselinePrompt，空库新上下文必弹）。
+  // 它与本段验证的新鲜度 toast 共用 #toast 单槽：慢 runner 上 R0/断言评估晚于 boot+4s 时，基线 toast 已把「稍后」
+  // 替换掉（onReplace → 60s 冷却）→ 等 toast 的断言 30s 超时（PR #141 CI 复现：与本段被测改动无关的竞态）。每次导航后立刻调用
+  const quietBoot = page => page.evaluate(() => { Sync.bootQuiet = () => {}; });
   const gateThrow = when => { if (report.resourceErrors.length) throw new Error('资源门' + when + '：核心请求失败 ' + report.resourceErrors.join('; ')); };
   try {
     const port = await pickPort();
@@ -153,7 +157,7 @@ async function run(chromium) {
     // 离线 freshness 门：同步拒绝/409 只验证客户端可观察协议，不触发真实上游；预期 409 豁免资源门。
     const rSt = wirePage(rp, report, '[R] '); rSt.expected409 = true;
     await rp.route('**/api/sync', route => route.request().method() === 'POST' && new URL(route.request().url()).pathname === '/api/sync' ? route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ ok: false, code: 'quality-gate', error: '离线质量门拒绝' }) }) : route.continue());
-    await rp.goto(base); await waitBoot(rp);
+    await rp.goto(base); await quietBoot(rp); await waitBoot(rp);
     await rp.evaluate(() => Sync.doSync());
     check('R0 freshness deny/409 真实触发 POST 且显示拒绝、不宣称同步成功', syncPosts === 1 && await rp.evaluate(() => /质量门|离线|失败|拒绝/.test(document.getElementById('status').textContent) && !/同步完成|成功/.test(document.getElementById('status').textContent)));
     // R0 计数仅用于本断言；后续 R2 验证“稍后”不产生新增 POST。
@@ -161,27 +165,29 @@ async function run(chromium) {
     const factBefore = await (await rc.request.get(base + 'api/freshness')).json();
     await rp.waitForFunction(() => !document.getElementById('toast').hidden && document.getElementById('toast').textContent.includes('稍后'));
     const promptAt = await rp.evaluate(() => JSON.parse(Store.get('radio.syncFreshness')).lastPromptAt);
-    await rp.reload(); await waitBoot(rp);
+    await rp.reload(); await quietBoot(rp); await waitBoot(rp);
     await rp.waitForFunction(() => typeof Sync !== 'undefined' && JSON.parse(Store.get('radio.syncFreshness') || '{}').lastPromptAt > 0);
     // 此处显式调度只验证冷却，不证明启动路径会重新调度。
     await rp.evaluate(() => Sync.scheduleFreshness());
     check('R1 刷新后冷却期不重复提醒', await rp.evaluate(p => document.getElementById('toast').hidden && JSON.parse(Store.get('radio.syncFreshness')).lastPromptAt === p, promptAt));
     // 仅清除提示冷却，模拟下一次到期；不修改成功事实。
-    await rp.evaluate(() => { const p = JSON.parse(Store.get('radio.syncFreshness')); p.lastPromptAt = 0; Store.set('radio.syncFreshness', JSON.stringify(p)); Sync.scheduleFreshness(); });
+    await rp.evaluate(() => { const p = JSON.parse(Store.get('radio.syncFreshness')); p.lastPromptAt = 0; Store.set('radio.syncFreshness', JSON.stringify(p), { auto: true }); Sync.scheduleFreshness(); }); // auto：模拟冷却到期非用户操作，不授予写者侧推送资格
     await rp.getByRole('button', { name: '稍后' }).click();
     const dismissed = await rp.evaluate(() => JSON.parse(Store.get('radio.syncFreshness')).dismissedUntil);
     const factAfter = await (await rc.request.get(base + 'api/freshness')).json();
     check('R2 稍后只记录延期，不发同步也不更改服务端成功事实', dismissed > Date.now() && syncPosts === 0 && JSON.stringify(factBefore) === JSON.stringify(factAfter));
+    // 先 reload：清掉 R2「稍后」点击留下的写者侧资格（Store.userActed），使 R4 的放行证据只剩下面这一次面板用户写
+    await rp.reload(); await quietBoot(rp); await waitBoot(rp);
     await rp.click('#sideManage'); await rp.click('#mTabD'); await rp.selectOption('#freshnessSetting', 'off');
     await rp.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness')).disabled === true);
     await rp.evaluate(() => Store.flush());
-    await rp.reload(); await waitBoot(rp);
+    await rp.reload(); await quietBoot(rp); await waitBoot(rp);
     await rp.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness') || '{}').disabled === true);
     await rp.evaluate(() => Sync.scheduleFreshness());
     check('R3 关闭提醒跨刷新持久且不再弹出', await rp.evaluate(() => document.getElementById('freshnessSetting').value === 'off' && document.getElementById('toast').hidden));
     await rc.close();
     const rc2 = await browser.newContext(); const rp2 = await rc2.newPage(); wirePage(rp2, report, '[R2] ');
-    await rp2.goto(base); await waitBoot(rp2);
+    await rp2.goto(base); await quietBoot(rp2); await waitBoot(rp2);
     await rp2.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness') || '{}').disabled === true);
     await rp2.evaluate(() => Sync.scheduleFreshness());
     check('R4 关闭状态从服务端恢复到全新浏览器上下文', await rp2.evaluate(() => document.getElementById('freshnessSetting').value === 'off' && document.getElementById('toast').hidden));

@@ -563,7 +563,7 @@ const bodyData = p => JSON.parse(p.body).data;
   await ok('核心面·后台自动写键：空库开局页被新鲜度提醒自动写入 radio.syncFreshness（无用户操作）→ 仅含提示态键的快照仍视同全空、unload 不推', async () => {
     const be = mkBackend(); // 空库开局
     const t = await mkTab({ be });
-    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 7, lastPromptAt: 1 })); // sync.js scheduleFreshness 开机后台自动写——修复前快照「字面非空」击穿门
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 7, lastPromptAt: 1 }), { auto: true }); // sync.js scheduleFreshness 开机后台自动写——修复前快照「字面非空」击穿门
     be.data = { 'radio.favs': '["他页"]', 'radio.theme': 'dark' }; be.rev = 5; // 他页写入（本页无 BC 通道/未感知）
     t.sb._winEv.beforeunload.forEach(fn => fn());
     await drain();
@@ -576,6 +576,18 @@ const bodyData = p => JSON.parse(p.body).data;
     const pushed = bodyData(t.be.posts()[0]);
     assert.strictEqual(pushed['radio.favs'], '["他页"]', '拉回的他页数据随快照汇合');
     assert.ok(pushed['radio.syncFreshness'], '提示态键随正常快照一起上行（门只拦「仅提示态」的未对账页）');
+  });
+  await ok('放行面·写者侧：空库开局页用户写入提示态键本体（关闭新鲜度提醒=面板用户操作，不带 auto）→ 快照仅含该键也照常 POST（pr-smoke R4 面：关闭状态须落服务端）', async () => {
+    const be = mkBackend(); // 空库开局
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: false, lastPromptAt: 1 }), { auto: true }); // 开机自动写
+    assert.strictEqual(t.Store.userActed, false, '后台 auto 写不置 userActed');
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true, lastPromptAt: 1 })); // app.js 面板 fs.onchange：用户选「关闭」——同一键、用户写者
+    assert.strictEqual(t.Store.userActed, true, '用户写置 userActed');
+    t.sb._winEv.beforeunload.forEach(fn => fn()); // unload flush（不走 sawData）
+    await drain();
+    assert.strictEqual(t.be.posts().length, 1, '用户写过的页即便快照仅含提示态键也必须上行（否则关闭提醒换浏览器即丢）');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '关闭状态落库服务端');
   });
   await ok('放行面：提示态键 + 任一用户数据键 → 快照承载用户状态，照常 POST（门不误伤）', async () => {
     const be = mkBackend();

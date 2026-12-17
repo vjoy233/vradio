@@ -18,6 +18,8 @@ const Store = {
   readFailed: false, // HTTP 主源读取失败后的 local 降级；后续写入仍须保留 dirty 重推资格
   rev: 0,         // lastServerRev（服务端发号；调试/可观测用，不参与仲裁比较）
   sawData: false, // 本页见过非空服务端数据（boot/apply 置位，内存标志跨会话不持久——reload 后重新对账重建）
+  userActed: false, // 本页发生过用户写入（set 未带 auto / remove）——空覆盖门的写者侧放行证据：后台自动写不置位，
+                    // 用户在面板改提示态键本体（关闭新鲜度提醒）时快照仍「仅提示态键」却必须上行（pr-smoke R4 面）；reload 归零
   pend: 0, bc: null,
   mem: null,      // 本页内存基线（KEYS → 本页 App 已见值）：同源多标签共享 localStorage，他页写镜像后本页
                   // 镜像「看起来已一致」，但 App 内存还是旧态——apply 的重载判定必须比对实例基线而非共享镜像（review#37 P1-2）
@@ -25,9 +27,11 @@ const Store = {
   KEYS: ['radio.favs', 'radio.recents', 'radio.health', 'radio.cfg', 'radio.songs', 'radio.volperst', 'radio.srcmem2',
     'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg', 'radio.syncFreshness'],
   // 空覆盖门的「提示态」键：由后台任务自动写入（无用户操作——sync.js scheduleFreshness 的新鲜度提醒），
-  // 只含本机提示时序/偏好、不承载可覆盖他端的用户数据。快照仅含这些键时视同全空（仍拦、改走 pull 对账）：
-  // 否则字面非空快照击穿门，空库开局页 unload/debounce flush 以 LWW 整库抹掉他端 favs/theme（nightly multi-tab
-  // [SD]/SB1 回归先例）。⚠ 新增「开机自动写」的 radio.* 键须同步登记此处
+  // 只含本机提示时序/偏好、不承载可覆盖他端的用户数据。快照仅含这些键且本页无用户写入（userActed）时视同全空
+  // （仍拦、改走 pull 对账）：否则字面非空快照击穿门，空库开局页 unload/debounce flush 以 LWW 整库抹掉他端
+  // favs/theme（nightly multi-tab [SD]/SB1 回归先例）。门按**写者**判定而非键名：后台自动写一律
+  // `Store.set(k, v, { auto: true })`（不置 userActed），用户路径不传——同一键两种写者语义不同（提示时序 vs
+  // 用户关闭提醒的偏好，值形态不可区分）。⚠ 新增「开机自动写」的 radio.* 键须同步登记此处 + 其写入点带 auto
   HINT_KEYS: ['radio.syncFreshness'],
 
   get dirty() { return localStorage.getItem('radio.storeDirty') === '1'; }, // 持久化标记（非白名单元键，原生读写防自触发推送）
@@ -47,8 +51,8 @@ const Store = {
   },
 
   get(k) { return localStorage.getItem(k); },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} if (this.mem) this.mem[k] = v; this.schedule(); },
-  remove(k) { try { localStorage.removeItem(k); } catch (_) {} if (this.mem) delete this.mem[k]; this.schedule(); },
+  set(k, v, opt) { if (!(opt && opt.auto)) this.userActed = true; try { localStorage.setItem(k, v); } catch (_) {} if (this.mem) this.mem[k] = v; this.schedule(); },
+  remove(k) { this.userActed = true; try { localStorage.removeItem(k); } catch (_) {} if (this.mem) delete this.mem[k]; this.schedule(); },
   schedule() {
     if (this.mode === 'local' && this.readFailed) this.dirty = true; // 不等 debounce/POST，关页与重载也能保住失败期改动
     clearTimeout(this.pend); this.pend = setTimeout(() => this.flush(), 300);
@@ -105,13 +109,13 @@ const Store = {
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
     clearTimeout(this.pend); // 他页重拉后本页 pending flush 的是新内存，不压他页改动）
     if (this.mode !== 'server') return;
-    // 空覆盖门（issue #42 A）：空库态开局的页（快照全空或仅含提示态键 HINT_KEYS + 从未见过非空服务端数据——
+    // 空覆盖门（issue #42 A）：空库态开局的页（快照全空或仅含提示态键 HINT_KEYS 且本页无用户写入 + 从未见过非空服务端数据——
     // 跨实例无 BC 通道，unload/visibility 触发的 flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是
     // last-write-wins（LWW 建立在双方都有数据上）而是 wipe；合法删除语义靠值表达（收藏清空 = favs
     // '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态（App 侧无任何「删 radio.* 键」路径）。
     // 此态改走 pull 对账先行、不上推；dirty 态静默返回（pull 的 dirty 分支会回调 flush 成环，且该组合
     // 业务不可达——置 dirty 的前提是有失败期写、有写快照即非全空）
-    const gate = Object.keys(this.snapshot()).some(k => !this.HINT_KEYS.includes(k)); // 快照是否承载用户数据（提示态键视同全空）
+    const gate = this.userActed || Object.keys(this.snapshot()).some(k => !this.HINT_KEYS.includes(k)); // 写者侧（用户写过）或内容侧（承载用户数据键；仅后台写的提示态键视同全空）
     if (!gate && !this.sawData) {
       // 拦下后改走 pull 对账（他端数据拉回镜像、sawData 置位恢复正常推送资格）。⚠ 该 pull 是
       // fire-and-forget：unload/切后台窗口内浏览器可能取消在途 fetch——「拉回他页数据」是 best-effort

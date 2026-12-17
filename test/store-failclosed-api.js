@@ -11,7 +11,7 @@ async function queuedRace(mutant) {
       const p = path.join(root, 'server.js'); let s = fs.readFileSync(p, 'utf8');
       const guard = "    if (!Object.keys(data).length && Object.keys(current.data).length) return done({ ok: false, status: 409, code: 'empty-overwrite', error: '拒绝以全空快照覆盖非空存储（合法删除请以空值表达：favs \"[]\"/cfg \"{}\"）' });";
       assert.ok(s.includes(guard)); s = s.replace(guard, '');
-      const route = '        storeWrite(clean).then(r => json(r.status || (r.ok ? 200 : 500), r));';
+      const route = '        storeWrite(clean).then(r => json(r.status || 200, r));';
       assert.ok(s.includes(route)); s = s.replace(route, "        if (!Object.keys(clean).length && Object.keys(storeRead().data).length) return json(409, { ok: false, code: 'empty-overwrite' });\n" + route);
       fs.writeFileSync(p, s);
     }

@@ -24,6 +24,11 @@ const Store = {
   inflight: false, trailing: false, // flush 单飞串行 + 尾随重推（review#37 P1-4，见 flush 注释）
   KEYS: ['radio.favs', 'radio.recents', 'radio.health', 'radio.cfg', 'radio.songs', 'radio.volperst', 'radio.srcmem2',
     'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg', 'radio.syncFreshness'],
+  // 空覆盖门的「提示态」键：由后台任务自动写入（无用户操作——sync.js scheduleFreshness 的新鲜度提醒），
+  // 只含本机提示时序/偏好、不承载可覆盖他端的用户数据。快照仅含这些键时视同全空（仍拦、改走 pull 对账）：
+  // 否则字面非空快照击穿门，空库开局页 unload/debounce flush 以 LWW 整库抹掉他端 favs/theme（nightly multi-tab
+  // [SD]/SB1 回归先例）。⚠ 新增「开机自动写」的 radio.* 键须同步登记此处
+  HINT_KEYS: ['radio.syncFreshness'],
 
   get dirty() { return localStorage.getItem('radio.storeDirty') === '1'; }, // 持久化标记（非白名单元键，原生读写防自触发推送）
   set dirty(v) { try { v ? localStorage.setItem('radio.storeDirty', '1') : localStorage.removeItem('radio.storeDirty'); } catch (_) {} },
@@ -100,14 +105,14 @@ const Store = {
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
     clearTimeout(this.pend); // 他页重拉后本页 pending flush 的是新内存，不压他页改动）
     if (this.mode !== 'server') return;
-    // 空覆盖门（issue #42 A）：空库态开局的页（快照全空 + 从未见过非空服务端数据——跨实例无 BC 通道，
-    // unload/visibility 触发的 flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是
+    // 空覆盖门（issue #42 A）：空库态开局的页（快照全空或仅含提示态键 HINT_KEYS + 从未见过非空服务端数据——
+    // 跨实例无 BC 通道，unload/visibility 触发的 flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是
     // last-write-wins（LWW 建立在双方都有数据上）而是 wipe；合法删除语义靠值表达（收藏清空 = favs
     // '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态（App 侧无任何「删 radio.* 键」路径）。
     // 此态改走 pull 对账先行、不上推；dirty 态静默返回（pull 的 dirty 分支会回调 flush 成环，且该组合
     // 业务不可达——置 dirty 的前提是有失败期写、有写快照即非全空）
-    const gate = this.snapshot();
-    if (!Object.keys(gate).length && !this.sawData) {
+    const gate = Object.keys(this.snapshot()).some(k => !this.HINT_KEYS.includes(k)); // 快照是否承载用户数据（提示态键视同全空）
+    if (!gate && !this.sawData) {
       // 拦下后改走 pull 对账（他端数据拉回镜像、sawData 置位恢复正常推送资格）。⚠ 该 pull 是
       // fire-and-forget：unload/切后台窗口内浏览器可能取消在途 fetch——「拉回他页数据」是 best-effort
       // 而非可靠保证（review#43 P2）；防 wipe 是硬保证（POST 已拦下），对账兜底靠下次 boot 重拉收敛

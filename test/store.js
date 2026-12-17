@@ -19,7 +19,8 @@
 //   [11] apply 键级合并：缺键保留绝不 removeItem / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）
 //   [12] 服务端 rev 只存不比（客户端不做 rev 仲裁）
 //   [13] 首次迁移：后端空 + 本地有镜像 → boot 静默 flush 推上去（老用户无感）
-//   [14] 空覆盖门（issue #42）：空库开局页 unload 不以全空快照清库（拦下发 pull 对账）；三个放行面
+//   [14] 空覆盖门（issue #42）：空库开局页 unload 不以全空快照清库（拦下发 pull 对账）；快照仅含后台
+//        自动写的提示态键（radio.syncFreshness）视同全空——nightly multi-tab [SD]/SB1 回归面；三个放行面
 //        （本页有写/sawData 见过非空/合法删除空值表达）+ 门后自愈
 //   [15] flush 单飞串行 + 尾随重推：在飞不并发/补发读最新内存/旧快照终态不清新 dirty/keepalive 旁路
 //        （review#37 P1-4 生产修复面；defer 后端手动 release 模拟乱序）
@@ -558,6 +559,31 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.ok(gets.length >= 1, '拦下后必须改走 pull 对账先行（issue #42 A：不发推、先对账）');
     assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["他页"]', '对账把他页数据拉回本页镜像（收敛）');
     assert.strictEqual(t.Store.sawData, true, 'pull apply 非空数据后 sawData 置位（此后本页恢复正常推送资格）');
+  });
+  await ok('核心面·后台自动写键：空库开局页被新鲜度提醒自动写入 radio.syncFreshness（无用户操作）→ 仅含提示态键的快照仍视同全空、unload 不推', async () => {
+    const be = mkBackend(); // 空库开局
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 7, lastPromptAt: 1 })); // sync.js scheduleFreshness 开机后台自动写——修复前快照「字面非空」击穿门
+    be.data = { 'radio.favs': '["他页"]', 'radio.theme': 'dark' }; be.rev = 5; // 他页写入（本页无 BC 通道/未感知）
+    t.sb._winEv.beforeunload.forEach(fn => fn());
+    await drain();
+    assert.strictEqual(t.be.posts().length, 0, '提示态键-only 快照不得 POST（否则 LWW 整库抹掉他端 favs/theme——nightly multi-tab [SD]/SB1 失败面）');
+    assert.strictEqual(be.data['radio.favs'], '["他页"]', '后端数据原样（未被击穿）');
+    assert.ok(t.sb.localStorage.getItem('radio.syncFreshness'), '提示态键留在本页镜像（拦门不剥键、不丢本机状态）');
+    assert.strictEqual(t.Store.sawData, true, '拦下后 pull 对账 → sawData 置位');
+    t.Store.set('radio.theme', 'light'); await t.Store.flush(); await drain(); // 此后正常写 → 推送恢复
+    assert.strictEqual(t.be.posts().length, 1, '对账后推送恢复正常（无卡态）');
+    const pushed = bodyData(t.be.posts()[0]);
+    assert.strictEqual(pushed['radio.favs'], '["他页"]', '拉回的他页数据随快照汇合');
+    assert.ok(pushed['radio.syncFreshness'], '提示态键随正常快照一起上行（门只拦「仅提示态」的未对账页）');
+  });
+  await ok('放行面：提示态键 + 任一用户数据键 → 快照承载用户状态，照常 POST（门不误伤）', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', '{}'); t.Store.set('radio.vol', '40');
+    await t.Store.flush(); await drain();
+    assert.strictEqual(t.be.posts().length, 1, '含用户数据键的快照不拦');
+    assert.strictEqual(be.data['radio.vol'], '40', '写入落库');
   });
   await ok('放行面①：空库开局页自己写过键 → 快照非空 → flush 照常 POST（正常 LWW 不受门影响）', async () => {
     const be = mkBackend();

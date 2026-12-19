@@ -8,9 +8,24 @@ const Evidence = require('./c3-evidence');
 const { mainUrls } = require('./measure-recommended-radio');
 const SHA = /^[a-f0-9]{40}$/, AGGREGATE = 'all-stations'; // 上游聚合清单覆盖全部台，不是流派
 const MIN_PER_CATEGORY = 3; // 门禁：每个拟投放分类至少 3 台真人试听
+const GAP_MS = 48 * 60 * 60 * 1000; // 两轮预登记最小间隔
 const fail = s => { throw Error(s); };
 const nameOf = c => (Array.isArray(c.names) && typeof c.names[0] === 'string' ? c.names[0] : '').trim();
 const slugOf = c => { const s = (c && Array.isArray(c.slugs) ? c.slugs : []).filter(x => x !== AGGREGATE); return s.length === 1 ? s[0] : null; };
+// 只认带时区的完整 ISO 日期时间；顺带拒绝 2 月 30 日等会被 Date.parse 自动进位的假日期。
+function isoMs(s) {
+  if (typeof s !== 'string') return NaN;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+  if (!m) return NaN;
+  const y = +m[1], mo = +m[2], d = +m[3], h = +m[4], mi = +m[5], se = +m[6];
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0), days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (y < 1000 || mo < 1 || mo > 12 || d < 1 || d > days[mo - 1] || h > 23 || mi > 59 || se > 59) return NaN;
+  if (m[9] && (+m[10] > 23 || +m[11] > 59)) return NaN;
+  const t = Date.parse(s); return Number.isFinite(t) ? t : NaN;
+}
+// 只用于比较完整探测参数；键顺序不同但值相同仍算一致。
+const canonical = v => Array.isArray(v) ? '[' + v.map(canonical).join(',') + ']' : v && typeof v === 'object'
+  ? '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}' : JSON.stringify(v);
 
 // want = 2：两轮合成证据；want = 1：单轮初筛，只用于出试听清单，不构成轮次证据。
 function assemble(reports, map, mainText, want) {
@@ -20,14 +35,19 @@ function assemble(reports, map, mainText, want) {
     // 脚本身份 = 脚本与探活引擎各自的 git blob SHA；没有的旧报告不能充当轮次证据。
     if (typeof r.scriptCommit !== 'string' || !SHA.test(r.scriptCommit) || typeof r.engineBlob !== 'string' || !SHA.test(r.engineBlob)) fail('第 ' + (i + 1) + ' 轮缺 scriptCommit / engineBlob：旧版测量脚本的报告不能作为轮次证据');
     if (typeof r.startedAt !== 'string' || !r.startedAt.trim() || !Array.isArray(r.candidates) || !r.candidates.length || !Array.isArray(r.results)) fail('第 ' + (i + 1) + ' 轮缺时间窗口、候选或结果');
+    if (!Number.isFinite(isoMs(r.startedAt))) fail('第 ' + (i + 1) + ' 轮 startedAt 不是合法 ISO 时间');
+    if (!r.probeSettings || typeof r.probeSettings !== 'object' || Array.isArray(r.probeSettings)) fail('第 ' + (i + 1) + ' 轮缺 probeSettings');
   });
   const [a, b] = reports;
   if (b && a.commit !== b.commit) fail('两轮上游 commit 不同');
   if (b && (a.scriptCommit !== b.scriptCommit || a.engineBlob !== b.engineBlob)) fail('两轮测量脚本 commit 不同');
+  if (b && isoMs(b.startedAt) - isoMs(a.startedAt) < GAP_MS) fail('两轮 startedAt 须至少间隔 48 小时且第二轮晚于第一轮');
+  if (b && canonical(a.probeSettings) !== canonical(b.probeSettings)) fail('两轮 probeSettings 不同');
   const urls = new Set(a.candidates.map(c => c.url)), others = reports.slice(1).map(r => new Map(r.candidates.map(c => [c.url, c])));
   if (urls.size !== a.candidates.length || others.some(m => m.size !== urls.size)) fail('两轮候选集不同');
   const res = reports.map((r, i) => { const m = new Map(); for (const x of r.results) { if (!x || !urls.has(x.url)) fail('第 ' + (i + 1) + ' 轮结果不属候选: ' + (x && x.url)); if (m.has(x.url)) fail('第 ' + (i + 1) + ' 轮结果重复: ' + x.url); m.set(x.url, x); } return m; });
-  const main = mainUrls(mainText), mainSet = new Set(main), dropped = {}, categories = new Set(), candidates = [];
+  // 证据边界做精确 URL 去重并保留首次顺序；候选重叠仍按同一集合判断，真实主库有重复行。
+  const main = [...new Set(mainUrls(mainText))], mainSet = new Set(main), dropped = {}, categories = new Set(), candidates = [];
   const rounds = reports.map(r => ({ window: r.startedAt, commit: r.commit, scriptCommit: r.scriptCommit, results: [] }));
   for (const c of a.candidates) {
     const slug = slugOf(c), overlap = mainSet.has(c.url);

@@ -4,14 +4,20 @@ const assert = require('assert'), fs = require('fs'), os = require('os'), path =
 const B = require('../tools/c3-rounds-to-evidence'), E = require('../tools/c3-evidence');
 const commit = 'a'.repeat(40), script = 'b'.repeat(40), engine = 'e'.repeat(40);
 const MAIN = '华语音乐,#genre#\n甲,http://main.test/a\n乙,http://main.test/b\n';
+const DUP_MAIN = '华语音乐,#genre#\n甲,http://main.test/a\n甲重复,http://main.test/a\n乙,http://main.test/b\n乙重复,http://main.test/b\n';
 const MAP = { _note: '说明键不是流派', jazz: '爵士', rock: '摇滚', tiny: '小类', talk: null };
+const T1 = '2026-12-12T02:00:00.000Z', T2 = '2026-12-14T12:00:00.000Z', WIN = { A: T1, B: T2, C: '2026-12-16T12:00:00.000Z' };
 const cand = (id, slug, extra) => Object.assign({ url: 'https://c.test/' + id, names: ['台 ' + id], slugs: [slug, 'all-stations'], logo: false, exactOverlap: false }, extra || {});
 const allOk = candidates => Object.fromEntries(candidates.map(c => [c.url, 'OK']));
 // codes：URL → 诊断 code；缺省即未测，不产生结果行
 function round(window, candidates, codes, opt) {
   const results = [];
   for (const c of candidates) { const code = codes[c.url]; if (code === undefined) continue; results.push(code === 'EXCEPTION' ? Object.assign({}, c, { exception: 'boom' }) : Object.assign({}, c, { result: { ok: code === 'OK', code, why: '', latencyMs: opt && opt.latency ? opt.latency(c.url) : 100 } })); }
-  return Object.assign({ commit, scriptCommit: script, engineBlob: engine, startedAt: window, candidates, results }, opt && opt.commit ? { commit: opt.commit } : null, opt && opt.scriptCommit ? { scriptCommit: opt.scriptCommit } : null, opt && opt.engineBlob ? { engineBlob: opt.engineBlob } : null);
+  const r = { commit, scriptCommit: script, engineBlob: engine, probeSettings: { limit: 5000, seconds: 1200, concurrency: 4 }, startedAt: WIN[window] || window, candidates, results };
+  if (opt) { // 覆盖值允许显式 undefined，用于缺字段拒绝路径
+    for (const k of ['commit', 'scriptCommit', 'engineBlob', 'startedAt', 'probeSettings']) if (k in opt) r[k] = opt[k];
+  }
+  return r;
 }
 const refusal = (reports, pattern) => assert.throws(() => B.convert(reports, MAP, MAIN), pattern);
 const jazz = Array.from({ length: 250 }, (_, i) => cand('j' + i, 'jazz')), rock = Array.from({ length: 20 }, (_, i) => cand('r' + i, 'rock')), set = jazz.concat(rock);
@@ -30,6 +36,13 @@ const inMain = cand('m1', 'jazz', { url: 'http://main.test/a', exactOverlap: tru
 out = B.convert([round('A', withMain, Object.assign(allOk(withMain), { 'https://c.test/j0': undefined })), round('B', withMain, allOk(withMain))], MAP, MAIN); r = E.evaluate(out.evidence);
 assert.strictEqual(out.evidence.candidates.length, 271); assert.deepStrictEqual(r.metrics.rounds.map(x => x.tested), [270, 271]);
 assert.strictEqual(r.metrics.merged.overlap, 1); assert.strictEqual(r.metrics.merged.newOk, 270); assert.strictEqual(r.arithmetic, 'PASS');
+// 真实主库有重复行：证据边界精确去重并保留首次顺序；重叠与新增算术不变。
+const clean = r.metrics.merged;
+out = B.convert([round('A', withMain, Object.assign(allOk(withMain), { 'https://c.test/j0': undefined })), round('B', withMain, allOk(withMain))], MAP, DUP_MAIN); r = E.evaluate(out.evidence);
+assert.deepStrictEqual(out.evidence.mainUrls, ['http://main.test/a', 'http://main.test/b']);
+assert.strictEqual(new Set(out.evidence.mainUrls).size, out.evidence.mainUrls.length);
+assert.strictEqual(r.metrics.merged.overlap, clean.overlap); assert.strictEqual(r.metrics.merged.newOk, clean.newOk);
+assert.strictEqual(r.structure, 'VALID'); assert.strictEqual(r.arithmetic, 'PASS');
 
 // 映射为 null = 明确不投放：不进候选也不进分母，计数留档供复核。
 const talk = Array.from({ length: 5 }, (_, i) => cand('t' + i, 'talk')), withTalk = jazz.concat(talk);
@@ -49,6 +62,19 @@ refusal([round('A', set, allOk(set), { scriptCommit: 'd'.repeat(40) }), round('B
 refusal([Object.assign(round('A', set, allOk(set)), { scriptCommit: undefined }), round('B', set, allOk(set))], /旧版测量脚本/); // C3 之前的 C2 报告不能充当轮次证据
 refusal([Object.assign(round('A', set, allOk(set)), { engineBlob: undefined }), round('B', set, allOk(set))], /engineBlob/); // 首次试跑的旧口径报告同样拒收
 refusal([round('A', set, allOk(set), { engineBlob: 'f'.repeat(40) }), round('B', set, allOk(set))], /脚本 commit 不同/); // 探活引擎变了也算换了脚本
+// 时间与探测参数是预登记的一部分：非 ISO、假日期、间隔不足、倒序、缺参数或参数变了都拒绝。
+refusal([round('2026-12-12 02:00:00', set, allOk(set)), round('B', set, allOk(set))], /不是合法 ISO 时间/);
+refusal([round('2026-02-30T02:00:00.000Z', set, allOk(set)), round('B', set, allOk(set))], /不是合法 ISO 时间/);
+refusal([round('A', set, allOk(set)), round('2026-12-14T01:59:59.999Z', set, allOk(set))], /至少间隔 48 小时/);
+refusal([round('B', set, allOk(set)), round('A', set, allOk(set))], /至少间隔 48 小时/);
+out = B.convert([round('A', set, allOk(set)), round('2026-12-14T02:00:00.000Z', set, allOk(set))], MAP, MAIN); // 恰好 48 小时可接受
+assert.strictEqual(E.evaluate(out.evidence).structure, 'VALID');
+const noProbe = round('A', set, allOk(set)); delete noProbe.probeSettings;
+refusal([noProbe, round('B', set, allOk(set))], /缺 probeSettings/);
+assert.throws(() => B.assemble([noProbe], MAP, MAIN, 1), /缺 probeSettings/);
+refusal([round('A', set, allOk(set)), round('B', set, allOk(set), { probeSettings: { limit: 5000, seconds: 1201, concurrency: 4 } })], /probeSettings 不同/);
+const pA = round('A', set, allOk(set)), pB = round('B', set, allOk(set)); pA.probeSettings = { limit: 5000, seconds: 1200, concurrency: 4 }; pB.probeSettings = { concurrency: 4, seconds: 1200, limit: 5000 };
+assert.strictEqual(E.evaluate(B.convert([pA, pB], MAP, MAIN).evidence).structure, 'VALID'); // 键顺序不同不等于参数不同
 refusal([round('A', jazz, allOk(jazz)), round('B', set, allOk(set))], /候选集不同/);
 const stray = round('B', set, allOk(set)); stray.results.push({ url: 'https://c.test/zzz', result: { code: 'OK', latencyMs: 1 } });
 refusal([round('A', set, allOk(set)), stray], /不属候选/);
@@ -98,13 +124,21 @@ try {
   const bytes = fs.readFileSync(out);
   assert.strictEqual(summary.evidenceSha256, crypto.createHash('sha256').update(bytes).digest('hex')); assert.strictEqual(E.evaluate(JSON.parse(bytes.toString('utf8'))).structure, 'VALID');
   assert(fs.readFileSync(list, 'utf8').includes('## 爵士（候选 250，两轮均 OK 250）'));
+  // 用仓库真实主库（含重复 URL）和有效第一轮报告加测试专用第二轮副本走 CLI；只验工具兼容，不是真实第二轮。
+  const firstReport = path.join(__dirname, '..', 'docs/test-reports/recommended-radio/2026-12-12T03-24-19-562Z/report.json');
+  const realFirst = JSON.parse(fs.readFileSync(firstReport, 'utf8')), fakeSecond = write('real-round2-copy.json', Object.assign({}, realFirst, { startedAt: '2026-12-14T12:00:00.000Z' }));
+  const realOut = path.join(root, 'real-main-evidence.json');
+  p = run(['--round', firstReport, '--round', fakeSecond, '--out', realOut]);
+  assert.strictEqual(p.status, 0, p.stderr); const realSummary = JSON.parse(p.stdout), realEvidence = JSON.parse(fs.readFileSync(realOut, 'utf8'));
+  assert.strictEqual(realSummary.structure, 'VALID'); assert.strictEqual(E.evaluate(realEvidence).structure, 'VALID');
+  assert(realEvidence.mainUrls.length > 0 && new Set(realEvidence.mainUrls).size === realEvidence.mainUrls.length);
   p = run(['--round', files[0], '--round', files[1], '--out', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /不得覆盖/);
-  p = run(['--round', files[0], '--round', files[0], '--out', path.join(root, 'x.json'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /两个时间窗口相同/); // 同一份报告充当两轮
+  p = run(['--round', files[0], '--round', files[0], '--out', path.join(root, 'x.json'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /至少间隔 48 小时/); // 同一份报告充当两轮
   p = run(['--round', files[0], '--map', map, '--radio', radio]); assert.strictEqual(p.status, 2); assert.match(p.stderr, /用法/);
   p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'y.json'), '--map', write('bad.json', Object.assign({}, MAP, { rock: 7 })), '--radio', radio]); assert.strictEqual(p.status, 1); assert.match(p.stderr, /映射值必须/);
   p = run(['--round', files[0], '--round', files[1], '--out', path.join(root, 'z.json'), '--map', map, '--radio', radio, '--per-category', '0']); assert.strictEqual(p.status, 2);
   assert(!['x.json', 'y.json', 'z.json'].some(f => fs.existsSync(path.join(root, f))), '被拒绝的调用不得留下输出文件');
-  assert.strictEqual(JSON.parse(fs.readFileSync(files[0], 'utf8')).startedAt, 'A', '不得改写输入报告');
+  assert.strictEqual(JSON.parse(fs.readFileSync(files[0], 'utf8')).startedAt, T1, '不得改写输入报告');
   // 单轮：只许出清单；带 --out、不带 --shortlist、清单路径撞上输入都拒绝。
   p = run(['--round', files[0], '--shortlist', path.join(root, 'one.md'), '--map', map, '--radio', radio]); assert.strictEqual(p.status, 0, p.stderr);
   assert.strictEqual(JSON.parse(p.stdout).mode, 'single-round-shortlist'); assert.strictEqual(JSON.parse(p.stdout).decision, 'NO_GO'); assert(fs.readFileSync(path.join(root, 'one.md'), 'utf8').includes('单轮初筛'));

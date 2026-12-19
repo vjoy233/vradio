@@ -116,7 +116,7 @@ const Store = {
     return changed;
   },
 
-  /* 对账合并（_reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
+  /* 对账合并（pull / _reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
      重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚；
      ② 自 snap（对账请求发出时的快照）之后被本地改过的键：用户在对账等待期间新增的收藏等不得被迟到响应覆盖，随后 POST
      固化成丢失（PR#141 review 二轮 P2）。snap = 当前快照时（boot 分支无等待窗口）② 自然为空。推上去的是「服务端键 +
@@ -199,10 +199,11 @@ const Store = {
     if (this.mode !== 'server') return;
     if (this.dirty) return this.flush();
     try {
+      const snap = this.snapshot(); // issue #144：GET 前快照，等待窗口内的本地写不参与 apply（迟到响应不得回滚后由 debounce 固化旧值）
       const r = await fetch('/api/store').then(x => x.json());
       if (!r || typeof r.data !== 'object' || !r.data) return;
       this.rev = r.rev || this.rev;
-      this.apply(r.data);
+      this._mergeServer(r.data, snap);
     } catch (_) {}
   },
 };

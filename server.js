@@ -31,7 +31,7 @@ const { qApplyOp, qTrim } = require('./quality-store'); // B2：质量聚合应�
 const { lsDayKeyOk, lsApplyOp } = require('./listen-stats'); // B3：收听统计 op 应用/日期键历法校验（与客户端同语义）
 const ROOT = __dirname, PORT = process.env.PORT || 8137, HOST = process.env.HOST || '127.0.0.1';
 const MAX_URL_LEN = 512;
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.txt': 'text/plain; charset=utf-8' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.txt': 'text/plain; charset=utf-8', '.json': 'application/json; charset=utf-8' }; // .json：sidecar 加载器按类型整份拒收 octet-stream（C3 真服务演练发现）
 // 写盘 tmp 名唯一化（pid+单调序号）：同目录双实例共用固定 `文件.tmp` 会互踩——A 实例 write 未 rename 时
 // B 实例 write 同名 tmp 覆盖内容，rename 后落盘的是对方的数据（test/quality.js「多标签合流/512 淘汰」
 // 用例随机假红的根因）。串行队列只护本进程，跨进程必须靠 tmp 名本身唯一。

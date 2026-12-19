@@ -75,12 +75,17 @@
     try { return await Promise.race([run(), timeout]); } catch (_) { return []; } finally { clearTimeout(timer); }
   }
   // 指针和内容均不可信：逐代限制字节、校验清单与 SHA-256；损坏时尝试上一代。
-  async function loadSnapshot(fetcher, base, timeoutMs = 5000) {
+  // timeoutMs 是单阶段时限；budgetMs（可选）是整次加载的总预算：指针与当代合计最多用掉一半，给上一代留另一半。
+  // 不传预算则各阶段独立计时（最坏 5 个阶段 × timeoutMs）。
+  async function loadSnapshot(fetcher, base, timeoutMs = 5000, budgetMs = Infinity) {
     if (typeof AbortController === 'undefined' || typeof TextDecoder === 'undefined') return [];
-    async function stage(task) {
+    const budget = Number.isFinite(budgetMs) ? budgetMs : null, deadline = Date.now() + budgetMs;
+    const limit = reserve => budget == null ? timeoutMs : Math.min(timeoutMs, Math.max(0, deadline - Date.now() - reserve));
+    async function stage(task, cap) {
+      if (!(cap > 0)) throw Error('timeout');
       const ctl = new AbortController(); let reader, timer;
       function cancel(r) { try { Promise.resolve(r.cancel()).catch(() => {}); } catch (_) {} }
-      const timeout = new Promise((_, reject) => { timer = setTimeout(() => { ctl.abort(); if (reader) cancel(reader); reject(Error('timeout')); }, timeoutMs); });
+      const timeout = new Promise((_, reject) => { timer = setTimeout(() => { ctl.abort(); if (reader) cancel(reader); reject(Error('timeout')); }, cap); });
       async function bytes(url, max) {
       const r = await fetcher(url, {signal:ctl.signal, cache:'no-store'});
       if (!r || !r.ok || !r.headers || !/^application\/(?:[\w.+-]*\+)?json(?:\s*;|$)/i.test(r.headers.get('content-type') || '') || Number(r.headers.get('content-length')) > max || !r.body || !r.body.getReader) { if (r && r.body && r.body.cancel) cancel(r.body); throw Error('invalid response'); }
@@ -100,9 +105,10 @@
     }
     const parse = b => JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(b));
     try {
-      const pointer = await stage(async bytes => parse(await bytes(base + '/current.json', MAX_MANIFEST)));
+      const pointer = await stage(async bytes => parse(await bytes(base + '/current.json', MAX_MANIFEST)), limit(budget == null ? 0 : budget / 2));
       if (!pointer || pointer.v !== 1) return [];
-      for (const id of [pointer.current, pointer.previous]) {
+      const hasPrevious = typeof pointer.previous === 'string' && /^[a-f0-9]{64}$/.test(pointer.previous);
+      for (const [generation, id] of [pointer.current, pointer.previous].entries()) {
         if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) continue;
         try {
           const rows = await stage(async bytes => {
@@ -117,9 +123,9 @@
           if (!digest) digest = sha256Bytes(data);
           if (data.length !== m.bytes || digest !== id) return [];
           return normalize(parse(data));
-          });
+          }, limit(generation === 0 && hasPrevious ? budget / 2 : 0));
           if (rows.length) return rows;
-        } catch (_) {} // 当前代不可用时继续上一代
+        } catch (_) {} // 当前代不可用时继续上一代；当代有上一代可退时只能占用总预算的一半
       }
       return [];
     } catch (_) { return []; }

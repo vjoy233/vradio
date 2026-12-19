@@ -6,11 +6,11 @@ const fs = require('fs'), path = require('path'), crypto = require('crypto');
 const Sidecar = require('./discovery-sidecar');
 const SOURCE = Sidecar.SOURCE, LICENSE = Sidecar.LICENSE;
 const hash = b => crypto.createHash('sha256').update(b).digest('hex');
-const HEX64 = /^[a-f0-9]{64}$/, LOCK = '.publish.lock';
-const LOCK_WAIT_MS = 5000, LOCK_STALE_MS = 10 * 60 * 1000, PRUNE_GRACE_MS = 60 * 60 * 1000;
+const HEX64 = /^[a-f0-9]{64}$/, LOCK = '.publish.lock', LOCK_GEN = /^\.publish\.lock\.(\d+)$/, EPOCH = '.publish.epoch';
+const LOCK_WAIT_MS = 5000, LOCK_INIT_GRACE_MS = 1000, PRUNE_GRACE_MS = 60 * 60 * 1000;
 // 持锁期间还在的暂存目录与指针临时文件必属已死写者。指针临时文件以点开头：静态服务的 dotfile 规则不会把它发出去。
-const RESIDUE = /^\.publish-[A-Za-z0-9]{6}$|^\.publish\.lock\.stale\.\d+\.[a-f0-9]{16}$|^\.?current\.\d+\.[a-f0-9]{16}\.tmp$/;
-const OWN = f => HEX64.test(f) || f === 'current.json' || f === LOCK || RESIDUE.test(f);
+const RESIDUE = /^\.publish-[A-Za-z0-9]{6}$|^\.publish\.lock\.stale\.\d+\.[a-f0-9]{16}$|^\.publish\.epoch\.\d+\.[a-f0-9]{16}\.tmp$|^\.?current\.\d+\.[a-f0-9]{16}\.tmp$/;
+const OWN = f => HEX64.test(f) || f === 'current.json' || f === EPOCH || f === LOCK || LOCK_GEN.test(f) || RESIDUE.test(f);
 let publishBusy = false;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 function validIso(s) { return typeof s === 'string' && ISO.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString() === s; }
@@ -62,25 +62,134 @@ function syncFile(p) { flush(p, 'r+'); }
 function syncDir(p) { try { flush(p, 'r'); } catch (_) {} }
 const sleep = ms => { if (typeof SharedArrayBuffer === 'function' && typeof Atomics === 'object') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); else { const end = Date.now() + ms; while (Date.now() < end) {} } };
 function alive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
-// 跨进程单写者：O_EXCL 建锁。持有者进程已退出、锁内容残缺或锁龄超限即视为陈旧；陈旧锁先原子改名再删，
-// 两个进程同时清锁时只有一个改名成功，不会误删对方刚建的新锁。
-function acquire(dir, waitMs) {
-  const lock = path.join(dir, LOCK), deadline = Date.now() + waitMs;
-  for (;;) {
-    try { const fd = fs.openSync(lock, 'wx'); try { fs.writeSync(fd, JSON.stringify({pid:process.pid, at:new Date().toISOString()})); } finally { fs.closeSync(fd); } return lock; }
-    catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      let holder = null, age = NaN;
-      try { holder = JSON.parse(fs.readFileSync(lock,'utf8')); age = Date.now() - fs.statSync(lock).mtimeMs; } catch (_) {}
-      if (!(holder && Number.isInteger(holder.pid) && alive(holder.pid)) || age > LOCK_STALE_MS) {
-        const stale = lock + '.stale.' + process.pid + '.' + crypto.randomBytes(8).toString('hex');
-        try { fs.renameSync(lock, stale); fs.unlinkSync(stale); } catch (_) {}
-        continue;
-      }
-      if (Date.now() >= deadline) throw Error('另一发布进程正在发布（pid ' + holder.pid + '），本次拒绝');
-      sleep(Math.min(50, Math.max(0, deadline - Date.now())));
-    }
+function validOwner(o) {
+  return !!o && o.v === 1 && Number.isInteger(o.pid) && o.pid > 0 && typeof o.token === 'string' &&
+    /^[a-f0-9]{16,128}$/.test(o.token) && validIso(o.at);
+}
+function readOwner(lock) {
+  try {
+    let f = lock;
+    if (fs.statSync(lock).isDirectory()) f = path.join(lock, 'owner.json');
+    const o = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return validOwner(o) ? o : null;
+  } catch (_) { return null; }
+}
+function lockGens(dir) {
+  const out = [];
+  for (const f of fs.readdirSync(dir)) { const m = LOCK_GEN.exec(f); if (m) out.push({seq:Number(m[1]), name:f, path:path.join(dir,f)}); }
+  return out.sort((a,b) => a.seq - b.seq);
+}
+// 代目录被清空后再发布不能把序号降回 1：慢初始者可能仍握着旧路径。只有确认自己为唯一持有者的候选才能推进 epoch，
+// 且只许 current<seq；失败者不写 epoch，避免并发失败者回退高水位。
+function readEpoch(dir) {
+  let s;
+  try { s = fs.readFileSync(path.join(dir, EPOCH), 'utf8'); }
+  catch (e) { if (e.code === 'ENOENT') return 0; throw e; }
+  let o; try { o = JSON.parse(s); } catch (_) { throw Error('发布锁代际记录损坏，拒绝发布'); }
+  if (!o || o.v !== 1 || !Number.isSafeInteger(o.seq) || o.seq < 0) throw Error('发布锁代际记录无效，拒绝发布');
+  return o.seq;
+}
+function writeEpoch(dir, seq) {
+  if (readEpoch(dir) >= seq) return false;
+  const p = path.join(dir, EPOCH), tmp = path.join(dir, '.publish.epoch.' + process.pid + '.' + crypto.randomBytes(8).toString('hex') + '.tmp');
+  try { fs.writeFileSync(tmp, JSON.stringify({v:1, seq}) + '\n'); syncFile(tmp); fs.renameSync(tmp, p); syncDir(dir); return readEpoch(dir) === seq; }
+  finally { try { fs.unlinkSync(tmp); } catch (_) {} }
+}
+function lockState(lock, now) {
+  let st; try { st = fs.statSync(lock); } catch (_) { return null; }
+  const owner = readOwner(lock);
+  if (owner) return alive(owner.pid) ? {kind:'live', owner} : {kind:'stale', owner};
+  // 目录建好但 owner 尚未原子落位：初始化中。只有超过宽限期仍残缺才可跳过，不能凭空文件立即接管。
+  return now - st.mtimeMs < LOCK_INIT_GRACE_MS ? {kind:'init'} : {kind:'stale'};
+}
+function lockBusy(state) {
+  if (state && state.kind === 'live' && state.owner && state.owner.pid) return Error('另一发布进程正在发布（pid ' + state.owner.pid + '），本次拒绝');
+  return Error('另一发布进程正在发布（锁初始化中），本次拒绝');
+}
+// 跨进程单写者：单调递增的代目录。竞争者用 mkdir 原子抢占同一代，失败者只能观察；
+// 接管旧锁只创建下一代，绝不 rename/删除对方目录。初始化宽限期后仍缺 owner 的旧代也可被越过，
+// 但写入 owner 后必须确认自己是最新且唯一非 stale 的持有者、并成功推进 epoch，否则绝不进入临界区。
+// 释放只删仍含本代 token 的目录。
+function writeOwner(lock, token) {
+  const tmp = path.join(lock, '.owner.' + process.pid + '.' + token + '.tmp');
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({v:1, pid:process.pid, at:new Date().toISOString(), token}), {flag:'wx'});
+    syncFile(tmp); fs.renameSync(tmp, path.join(lock, 'owner.json')); syncDir(lock);
+  } finally { try { fs.unlinkSync(tmp); } catch (_) {} }
+}
+function ownsCurrent(dir, seq, token) {
+  const gens = lockGens(dir), top = gens[gens.length - 1], owner = top && readOwner(top.path);
+  return !!(top && top.seq === seq && owner && owner.pid === process.pid && owner.token === token);
+}
+// 申领成功还必须同时满足：epoch 尚未达到本代、本代是最新一代，且所有其他代都不处于 live/init。
+// 只复查 top/prev 会被低代复活或已释放高代的迟到申领者绕过；任何非 stale 的其他代都先让它退让。
+function claimValid(dir, seq, token) {
+  if (readEpoch(dir) >= seq || !ownsCurrent(dir, seq, token)) return false;
+  for (const g of lockGens(dir)) {
+    if (g.seq === seq) continue;
+    const state = lockState(g.path, Date.now());
+    if (state && state.kind !== 'stale') return false;
   }
+  const legacy = lockState(path.join(dir, LOCK), Date.now());
+  return !legacy || legacy.kind === 'stale';
+}
+function releaseOwned(lock) {
+  try { const owner = readOwner(lock.path); if (owner && owner.token === lock.token) fs.rmSync(lock.path, {recursive:true, force:true}); } catch (_) {}
+}
+function discardOwned(lock) {
+  try { const owner = readOwner(lock.path); if (!owner || owner.token === lock.token) fs.rmSync(lock.path, {recursive:true, force:true}); } catch (_) {}
+}
+function acquire(dir, waitMs) {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const gens = lockGens(dir), top = gens[gens.length - 1], now = Date.now(), epoch = readEpoch(dir);
+    let blocked = null, legacy = null;
+    try { legacy = lockState(path.join(dir, LOCK), now); } catch (_) {}
+    if (legacy && legacy.kind !== 'stale') blocked = legacy;
+    for (const g of gens) {
+      const state = lockState(g.path, now);
+      if (state && !blocked && state.kind !== 'stale') blocked = state;
+    }
+    if (!blocked) {
+      const seq = Math.max(top ? top.seq : 0, epoch) + 1, lock = {seq, path:path.join(dir, LOCK + '.' + seq), token:crypto.randomBytes(16).toString('hex')};
+      try { fs.mkdirSync(lock.path); }
+      catch (e) {
+        if (e.code !== 'EEXIST') throw e;
+        if (Date.now() >= deadline) throw lockBusy(lockState(lock.path, Date.now()));
+        sleep(10); continue;
+      }
+      try {
+        writeOwner(lock.path, lock.token);
+        // 写入 owner 后扫描全部代：旧初始化者或迟到的低代不能恰在此时恢复并进入；
+        // 先全部退让，只有唯一候选才允许推进 epoch，之后才可进入临界区。
+        if (claimValid(dir, seq, lock.token)) {
+          try { if (writeEpoch(dir, seq)) return lock; } catch (e) { releaseOwned(lock); throw e; }
+        }
+        releaseOwned(lock);
+      } catch (e) {
+        const exists = fs.existsSync(lock.path);
+        discardOwned(lock);
+        // 初始化超过宽限期被越过时，新持有者可能已清掉本代目录：只回到观察者位置，绝不继续写。
+        if (e.code === 'ENOENT' && !exists) continue;
+        throw e;
+      }
+      if (Date.now() >= deadline) throw Error('另一发布进程正在发布（锁初始化竞争），本次拒绝');
+      sleep(10); continue;
+    }
+    if (Date.now() >= deadline) throw lockBusy(blocked);
+    sleep(Math.min(25, Math.max(0, deadline - Date.now())));
+  }
+}
+function cleanUnderLock(dir, lock) {
+  for (const f of fs.readdirSync(dir)) if (RESIDUE.test(f)) fs.rmSync(path.join(dir,f), {recursive:true, force:true});
+  for (const g of lockGens(dir)) {
+    if (g.seq === lock.seq) continue;
+    const state = lockState(g.path, Date.now());
+    if (state && state.kind !== 'stale') continue; // live/init 都不动；活持有者或刚创建的竞争者只由其自身退让/释放
+    fs.rmSync(g.path, {recursive:true, force:true});
+  }
+  const legacy = path.join(dir, LOCK), legacyState = fs.existsSync(legacy) ? lockState(legacy, Date.now()) : null;
+  if (legacyState && legacyState.kind === 'stale') fs.rmSync(legacy, {recursive:true, force:true});
 }
 function withLock(dir, waitMs, fn) {
   fs.mkdirSync(dir, {recursive:true}); dir = fs.realpathSync(dir); // 之后只用解析后的真实路径
@@ -88,9 +197,10 @@ function withLock(dir, waitMs, fn) {
   if (foreign) throw Error('目标目录含无关条目 ' + foreign + '，不是快照目录，拒绝写入');
   const lock = acquire(dir, waitMs);
   try { // 持锁时仍在的残留必属已死写者，可安全清理
-    for (const f of fs.readdirSync(dir)) if (RESIDUE.test(f)) fs.rmSync(path.join(dir,f), {recursive:true, force:true});
+    cleanUnderLock(dir, lock);
+    if (!ownsCurrent(dir, lock.seq, lock.token)) throw Error('发布锁已失效，本次拒绝');
     return fn();
-  } finally { try { fs.unlinkSync(lock); } catch (_) {} }
+  } finally { releaseOwned(lock); }
 }
 function commitPointer(dir, current, previous) {
   const tmp = path.join(dir,'.current.'+process.pid+'.'+crypto.randomBytes(8).toString('hex')+'.tmp');

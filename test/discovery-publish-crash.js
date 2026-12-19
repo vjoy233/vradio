@@ -18,10 +18,10 @@ try {
   const oldSha=P.publish(dir,old), child=cp.spawnSync(process.execPath,[__filename,'crash',dir,point]);
   assert.strictEqual(child.status,71,point+': '+child.stderr);
   // 硬退出绕过 finally：锁一定留在盘上，读者不受影响；下一次发布接管陈旧锁并清掉残留。
-  assert(fs.existsSync(path.join(dir,'.publish.lock')),point+' 留下锁');
+  assert.strictEqual(fs.readdirSync(dir).filter(f=>/^\.publish\.lock(\.\d+)?$/.test(f)).length,1,point+' 留下锁');
   assert.strictEqual(P.load(dir).manifest.sha256,point==='pointer-rename'?sha:oldSha);
   assert.strictEqual(P.publish(dir,raw),sha); assert.strictEqual(P.load(dir).manifest.sha256,sha);
-  assert.deepStrictEqual(fs.readdirSync(dir).filter(f=>f.startsWith('.publish')||f.endsWith('.tmp')),[],point+' 重试后无残留无锁');
+  assert.deepStrictEqual(fs.readdirSync(dir).filter(f=>f!=='.publish.epoch'&&(f.startsWith('.publish')||f.endsWith('.tmp'))),[],point+' 重试后无残留无锁');
   // 指针提交后退出并重试也不得把 previous 从旧代改成自身。
   const pointer=JSON.parse(fs.readFileSync(path.join(dir,'current.json'),'utf8'));
   assert.strictEqual(pointer.previous,oldSha,point);

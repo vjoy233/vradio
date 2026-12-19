@@ -190,7 +190,7 @@ vradio/
 ├── contracts/        # 双端契约单一来源：radio-keys.json 键白名单 + 诊断/质量/元数据/备份 v3/精选 sidecar schema + fixtures 黄金样本（Web/安卓两侧测试共同点名）
 ├── discovery-sidecar.js # C3 精选 sidecar 只读加载器（脚本默认不加载；硬关闭、整份校验、损坏回退）
 ├── discovery-publish.js # C3 独立快照发布器（只写调用方目录；归一化落盘 + rename 前复读校验）
-├── tools/            # c3-evidence.js：离线证据算术检查（固定 NO_GO，不联网/不发布）
+├── tools/            # C3 两轮复测：measure-recommended-radio.js 测量器 / c3-rounds-to-evidence.js 轮次合成 / c3-evidence.js 算术检查（固定 NO_GO，不发布）
 ├── test/             # 零依赖测试体系 L0–L5：run.js 总入口 + harness/（假时钟/假浏览器/HTTP fixture）+ 30+ 用例文件 + nightly/（drills/real-sources/soak 夜间演练）
 ├── ui-demo/          # 浏览器 E2E 脚本：pr-smoke.cjs PR 门 / multi-tab.cjs 多标签对抗 / browser-matrix.cjs 十视口矩阵（.ci/browser/ 为独立 Playwright 工具目录）
 ├── android/          # 安卓原生版（Kotlin + Compose + Media3，monorepo 子目录）：详见 android/README.md

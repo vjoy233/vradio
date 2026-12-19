@@ -81,4 +81,4 @@ function main(args) {
   } catch (e) { console.error('无法读取或解析证据：' + e.message); return 2; }
 }
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
-module.exports = { evaluate, main };
+module.exports = { CODES, evaluate, main }; // CODES：诊断枚举单一来源，轮次合成器复用

@@ -1,0 +1,3 @@
+# C3 测量报告与证据按原始字节入库、检出：工具记录的 sha256 要能在任何机器复现（autocrlf 会改行尾）
+docs/test-reports/recommended-radio/** -text
+docs/test-reports/c3-evidence/** -text

@@ -25,10 +25,11 @@ const Store = {
   KEYS: ['radio.favs', 'radio.recents', 'radio.health', 'radio.cfg', 'radio.songs', 'radio.volperst', 'radio.srcmem2',
     'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg', 'radio.syncFreshness'],
   // 空覆盖门的「提示态」键：只含本机提示时序/偏好、不承载可覆盖他端的用户数据（sync.js scheduleFreshness 的新鲜度
-  // 提醒：开机后台自动写 lastPromptAt，用户点「稍后」/面板关闭提醒也写同一键）。快照仅含这些键且本页从未见过非空服务端
-  // 数据时，不得直接全量 POST——服务端 409 门只拦字面全空，会接受并抹掉他端 favs/theme（nightly multi-tab [SD]/SB1
-  // 回归先例；PR#141 review P1：按写者放行「用户写过提示键」同样会 wipe）。flush 对该态改走「先 GET 对账合并再推」
-  // （见 flush / _reconcileHint），按快照**内容**判定、不区分写者。
+  // 提醒：开机后台自动写 lastPromptAt，用户点「稍后」/面板关闭提醒也写同一键）。快照仅含这些键且本页从未见过承载
+  // 用户数据键的服务端数据时，不得直接全量 POST——服务端 409 门只拦字面全空，会接受并抹掉他端 favs/theme
+  // （nightly multi-tab [SD]/SB1 回归先例；PR#141 review P1：按写者放行「用户写过提示键」同样会 wipe）。flush 对该态
+  // 改走「先 GET 对账合并再推」（见 flush / _reconcileHint），按快照**内容**判定、不区分写者；服务端仅含提示态键的
+  // 库同样不构成 sawData（见 carries）。
   // ⚠ 新增「开机自动写」的 radio.* 键须同步登记此处，否则空库开局页会以它为唯一键的快照直推
   HINT_KEYS: ['radio.syncFreshness'],
 
@@ -57,6 +58,11 @@ const Store = {
   }, // 写放大护栏：音量条拖动等连续写攒批
 
   snapshot() { const o = {}; for (const k of this.KEYS) { const v = localStorage.getItem(k); if (v != null) o[k] = v; } return o; },
+  // 快照/服务端 data 是否「承载用户数据键」= 含任一非提示态键。空覆盖门与 sawData 的统一判据：仅提示态键（HINT_KEYS）
+  // 的集合视同全空——它不是可被 wipe 的用户数据，也不能授予本页推送资格（服务端仅含提示态键时 boot 不得置 sawData，
+  // 否则 goto→reload 这类序列会让空库页凭一次提示态 POST 变成「见过数据」的页、随后以提示态快照整库覆盖他端——
+  // PR#141 对账路径实测回归面）
+  carries(o) { return Object.keys(o || {}).some(k => !this.HINT_KEYS.includes(k)); },
 
   async boot() { // App.boot 尾部异步调用：镜像先行渲染（首屏不等网络），此处才与后端对账（外部 review P1-3）
     if (!location.protocol.startsWith('http')) return;
@@ -66,11 +72,11 @@ const Store = {
       this.readFailed = false;
       this.mode = 'server'; this.rev = r.rev || 0;
       const data = r.data;
-      if (!Object.keys(data).length) { // 首次迁移：镜像作初始快照静默推上去（老用户无感）
-        if (Object.keys(this.snapshot()).length) await this.flush();
-        return;
+      if (!this.carries(data)) { // 服务端不承载用户数据键（空库 或 仅提示态键）：不置 sawData（见 carries 注释）
+        if (Object.keys(this.snapshot()).length) { await this.flush(); return; } // 本地有镜像 → 首次迁移/提示态推送（提示态走对账路径，本地新写胜）
+        this.apply(data); return; // 本地空：只收服务端提示键（关闭提醒等偏好跨端同步），不获推送资格
       }
-      this.sawData = true; // 本页已知服务端非空（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
+      this.sawData = true; // 本页已知服务端承载用户数据（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
       if (this.dirty) return this.flush(); // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
       this.apply(data);
     } catch (_) { this.readFailed = true; } // 后端不可用：留 local 模式；只在后续实际写入时置 dirty，不能回推只读旧镜像
@@ -88,7 +94,7 @@ const Store = {
      整表重渲，打断滚动/阅读（AIbot P3-3）；其余键变化才走 App.applyServerStore 内存重载 */
   apply(data) {
     if (!this.mem) this.mem = this.snapshot(); // init 未走的直调 apply：懒初始化（此时镜像即内存基线）
-    if (data && Object.keys(data).length) this.sawData = true; // 拉到非空数据即「见过」（pull 链同置，issue #42 门放行证据）
+    if (this.carries(data)) this.sawData = true; // 拉到承载用户数据键的服务端数据即「见过」（pull 链同置，issue #42 门放行证据；仅提示态键不算，见 carries）
     let changed = false;
     const diff = [];
     for (const k of this.KEYS) {
@@ -112,7 +118,7 @@ const Store = {
     // 而是 wipe；合法删除语义靠值表达（收藏清空 = favs '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态
     // （App 侧无任何「删 radio.* 键」路径）。快照仅含提示态键 HINT_KEYS 的与此同罪：服务端 409 门只拦字面全空。
     const snap = this.snapshot(), keys = Object.keys(snap);
-    if (!this.sawData && !keys.some(k => !this.HINT_KEYS.includes(k))) { // 快照不承载任何用户数据键（全空 或 仅提示态键）
+    if (!this.sawData && !this.carries(snap)) { // 快照不承载任何用户数据键（全空 或 仅提示态键）
       if (!keys.length) { // 全空：改走 pull 对账先行、不上推；dirty 态静默返回（pull 的 dirty 分支会回调 flush 成环）
         // ⚠ 该 pull 是 fire-and-forget：unload/切后台窗口内浏览器可能取消在途 fetch——「拉回他页数据」是 best-effort
         // 而非可靠保证（review#43 P2）；防 wipe 是硬保证（POST 已拦下），对账兜底靠下次 boot 重拉收敛
@@ -151,12 +157,12 @@ const Store = {
     try {
       const r = await fetch('/api/store', { keepalive: !!keepalive }).then(x => x.json());
       if (!r || typeof r.data !== 'object' || !r.data || Array.isArray(r.data)) throw new Error('store read failed');
-      if (Object.keys(r.data).length) { // 服务端非空：合并后推。本地提示键是待上行的新写，不参与 apply（apply 的「后端为准」只针对服务端承载的用户数据键）
-        this.rev = r.rev || this.rev;
+      this.rev = r.rev || this.rev;
+      if (this.carries(r.data)) { // 服务端承载用户数据键：合并后推。本地提示键是待上行的新写，不参与 apply（apply 的「后端为准」只针对服务端承载的用户数据键）
         const merged = Object.assign({}, r.data);
         for (const k of this.HINT_KEYS) if (snap[k] != null) delete merged[k];
         this.apply(merged); // → sawData 置位；服务端键汇入镜像，随下方 POST 一起上行
-      }
+      } // 服务端空 或 仅提示态键：无可覆盖，本地提示键是新写（本地胜、不对账），直接 POST
     } catch (_) { return; } // 对账失败：不盲推（防 wipe 优先），提示键留镜像待下次 boot/flush 重试
     return this._postSnapshot(keepalive);
   },

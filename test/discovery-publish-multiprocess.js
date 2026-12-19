@@ -12,16 +12,23 @@ const gens=dir=>fs.readdirSync(dir).filter(f=>/^\.publish\.lock(\.\d+)?$/.test(f
 
 if (process.argv[2]==='worker') {
  const id=process.argv[3], dir=path.resolve(process.argv[4]), mode=process.argv[5], waitMs=Number(process.argv[6]), barrier=path.resolve(process.argv[7]);
- const raw=mkRaw(id), write=fs.writeFileSync, mkdir=fs.mkdirSync;
+ const raw=mkRaw(id), write=fs.writeFileSync, mkdir=fs.mkdirSync, rename=fs.renameSync;
  const under=p=>path.resolve(p).startsWith(dir+path.sep), parentIsDir=p=>path.dirname(path.resolve(p))===dir;
- let heldInit=false,heldClaim=false,heldCrit=false;
+ let heldInit=false,heldClaim=false,heldCrit=false,heldOwner=false,heldEpoch=false;
  function hold(tag,release){ signal(barrier,tag+'-'+id); waitFile(path.join(barrier,release)); }
- if (mode==='init' || mode==='init-critical') {
+ if (mode==='init' || mode==='init-critical' || mode==='init-owner') {
   // mkdir 已落盘、owner 尚未原子发布：制造一个真实的初始化窗口。
   fs.mkdirSync=function(p,...args){ const r=mkdir.call(fs,p,...args); if(!heldInit && parentIsDir(p) && /^\.publish\.lock\.\d+$/.test(path.basename(p))) { heldInit=true; hold('init','release-init-'+id); } return r; };
  } else if (mode==='pre-claim') {
   // 都读完同一个陈旧锁、都算好目标代，在 mkdir 前对齐后再同时抢。
   fs.mkdirSync=function(p,...args){ if(!heldClaim && parentIsDir(p) && /^\.publish\.lock\.\d+$/.test(path.basename(p))) { heldClaim=true; hold('ready','go'); } return mkdir.call(fs,p,...args); };
+ }
+ if (mode==='init-owner') {
+  // owner 已 rename 落盘、尚未做全代复核：让旧初始化者停在复核前，给高代完成/释放的机会。
+  fs.renameSync=function(src,dst){ const abs=path.resolve(dst), r=rename.call(fs,src,dst); if(!heldOwner && path.basename(abs)==='owner.json' && path.dirname(path.dirname(abs))===dir) { heldOwner=true; hold('owner','release-owner-'+id); } return r; };
+ } else if (mode==='hold-epoch') {
+  // 本代 epoch 已推进、尚未清理/进入临界区：让高代停在申领点，等低代复活后再继续。
+  fs.renameSync=function(src,dst){ const r=rename.call(fs,src,dst); if(!heldEpoch && path.resolve(dst)===path.join(dir,'.publish.epoch')) { heldEpoch=true; hold('epoch','release-epoch-'+id); } return r; };
  }
  if (mode==='critical' || mode==='pre-claim' || mode==='init-critical') {
   // 已持锁进入临界区，在首个快照字节落盘前停住。
@@ -177,7 +184,45 @@ const releaseInit=id=>signal(barrier,'release-init-'+id);
    const rc=result('aba-c'); assert.strictEqual(rc.ok,true,JSON.stringify(rc)); assert.strictEqual(P.load(dir).manifest.sha256,rc.sha);
    assert.deepStrictEqual(fs.readdirSync(dir).sort(),[b,rc.sha,'current.json','.publish.epoch'].sort());
   }
-  console.log('discovery-publish-multiprocess: init/live/hard-exit/clean-race/token/epoch passed');
+  // 8) 高代已推进 epoch 后退让前，旧低代写 owner 复活；高代完成释放后，低代不得续用旧代/回退 epoch，只能重新申领更高代。
+  {
+   const dir=path.join(root,'epoch-resurrect'); fs.mkdirSync(dir);
+   const a=spawnWorker('p1-a',dir,'init-owner',10000); waitFile(path.join(barrier,'init-p1-a'));
+   const first=path.join(dir,'.publish.lock.1'), old=new Date(Date.now()-2*60*1000); fs.utimesSync(first,old,old);
+   const stale2=path.join(dir,'.publish.lock.2'); fs.mkdirSync(stale2);
+   fs.writeFileSync(path.join(stale2,'owner.json'),JSON.stringify({v:1,pid:2147483646,at:old.toISOString(),token:'e'.repeat(32)}));
+   fs.utimesSync(stale2,old,old);
+   const b=spawnWorker('p1-b',dir,'hold-epoch',10000); waitFile(path.join(barrier,'epoch-p1-b'));
+   assert.deepStrictEqual(gens(dir),['.publish.lock.1','.publish.lock.2','.publish.lock.3']);
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,3);
+   assert.strictEqual(P.load(dir),null);
+   releaseInit('p1-a'); waitFile(path.join(barrier,'owner-p1-a'));
+   signal(barrier,'release-epoch-p1-b'); const br=await finish(b); assert.strictEqual(br.code,0,br.err);
+   const rb=result('p1-b'); assert.strictEqual(rb.ok,true,JSON.stringify(rb)); assert.strictEqual(P.load(dir).manifest.sha256,rb.sha);
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,3);
+   assert.deepStrictEqual(gens(dir),['.publish.lock.1'],'高代完成只保留仍未退让的旧低代'); assert.strictEqual(P.load(dir).manifest.sha256,rb.sha);
+   signal(barrier,'release-owner-p1-a'); const ar=await finish(a); assert.strictEqual(ar.code,0,ar.err);
+   const ra=result('p1-a'); assert.strictEqual(ra.ok,true,JSON.stringify(ra)); assert.strictEqual(ra.sha,shaOf(mkRaw('p1-a')));
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,4,'旧代不能回退 epoch，只能重新申领 seq4');
+   assert.deepStrictEqual(gens(dir),[]); assert.strictEqual(P.load(dir).manifest.sha256,ra.sha);
+  }
+  // 9) 迟到者先读到 stale 并在 mkdir 前停住；赢家完成并释放同一路径后，迟到者不得复用已推进 epoch 的 seq。
+  {
+   const dir=path.join(root,'epoch-reuse'); fs.mkdirSync(dir);
+   const stale2=path.join(dir,'.publish.lock.2'); fs.mkdirSync(stale2);
+   fs.writeFileSync(path.join(stale2,'owner.json'),JSON.stringify({v:1,pid:2147483646,at:'2026-11-26T00:00:00.000Z',token:'d'.repeat(32)}));
+   try { fs.unlinkSync(path.join(barrier,'go')); } catch (_) {}
+   const d=spawnWorker('reuse-d',dir,'pre-claim',10000); waitFile(path.join(barrier,'ready-reuse-d'));
+   const won=P.publish(dir,mkRaw('reuse-b')); assert.strictEqual(P.load(dir).manifest.sha256,won);
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,3); assert.deepStrictEqual(gens(dir),[]);
+   signal(barrier,'go'); waitFile(path.join(barrier,'crit-reuse-d'));
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,4);
+   assert.deepStrictEqual(gens(dir),['.publish.lock.4'],'迟到者不得复用已推进的 seq3');
+   release('reuse-d'); const dr=await finish(d); assert.strictEqual(dr.code,0,dr.err);
+   const rd=result('reuse-d'); assert.strictEqual(rd.ok,true,JSON.stringify(rd)); assert.strictEqual(P.load(dir).manifest.sha256,rd.sha);
+   assert.strictEqual(JSON.parse(fs.readFileSync(path.join(dir,'.publish.epoch'),'utf8')).seq,4); assert.deepStrictEqual(gens(dir),[]);
+  }
+  console.log('discovery-publish-multiprocess: init/live/hard-exit/clean-race/token/epoch-resurrection/reuse passed');
  } finally {
   for (const c of kids) if (c.exitCode===null && c.signalCode===null) { try { c.kill(); } catch (_) {} }
   try { fs.rmSync(root,{recursive:true,force:true}); } catch (_) {}

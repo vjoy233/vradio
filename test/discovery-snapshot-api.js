@@ -21,7 +21,7 @@ function fetcher(url,opts){ return new Promise((resolve,reject)=>{ const req=htt
   assert.strictEqual(r.status,200); assert.strictEqual(r.headers['content-type'],'application/json; charset=utf-8'); assert.deepStrictEqual(JSON.parse(r.body),{v:1,current:shaB,previous:shaA});
   // 残留不可读：点开头的暂存目录与指针临时文件被静态服务的 dotfile 规则拒绝。
   fs.mkdirSync(path.join(store,'.publish-ab12cd')); fs.writeFileSync(path.join(store,'.publish-ab12cd','radio-discovery.json'),'x'); fs.writeFileSync(path.join(store,'.current.1.0123456789abcdef.tmp'),'{}');
-  for (const p of ['/.publish-ab12cd/radio-discovery.json','/.current.1.0123456789abcdef.tmp']) assert.strictEqual((await get('/discovery-snapshots'+p)).status,403,p);
+  for (const p of ['/.publish-ab12cd/radio-discovery.json','/.current.1.0123456789abcdef.tmp','/.publish.epoch']) assert.strictEqual((await get('/discovery-snapshots'+p)).status,403,p);
   // 当前代字节被改：服务照常把坏文件发出去，校验在读者侧完成 → 回退上一代。
   fs.writeFileSync(path.join(store,shaB,'radio-discovery.json'),'broken');
   assert.deepStrictEqual(await S.loadSnapshot(fetcher,base),a.items,'corrupt current falls back over real HTTP');
@@ -31,7 +31,7 @@ function fetcher(url,opts){ return new Promise((resolve,reject)=>{ const req=htt
   assert.throws(()=>P.publish(store,b),/同名快照不完整或损坏/);
   fs.writeFileSync(path.join(store,shaB,'radio-discovery.json'),JSON.stringify(b)+'\n');
   assert.strictEqual(P.publish(store,b),shaB); assert.deepStrictEqual(await S.loadSnapshot(fetcher,base),b.items);
-  assert.deepStrictEqual(fs.readdirSync(store).sort(),[shaA,shaB,'current.json'].sort(),'retry leaves only generations and the pointer');
+  assert.deepStrictEqual(fs.readdirSync(store).sort(),[shaA,shaB,'current.json','.publish.epoch'].sort(),'retry leaves only generations, the pointer and the lock epoch');
   // 独立失败隔离：快照整体缺失、指针损坏、指针越界、指针版本未知 → 加载器一律返回空且不抛，主站照常。
   const cases=[
     [()=>fs.rmSync(store,{recursive:true,force:true}),'missing store'],

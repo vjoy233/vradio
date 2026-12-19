@@ -19,8 +19,11 @@
 //   [11] apply 键级合并：缺键保留绝不 removeItem / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）
 //   [12] 服务端 rev 只存不比（客户端不做 rev 仲裁）
 //   [13] 首次迁移：后端空 + 本地有镜像 → boot 静默 flush 推上去（老用户无感）
-//   [14] 空覆盖门（issue #42）：空库开局页 unload 不以全空快照清库（拦下发 pull 对账）；三个放行面
-//        （本页有写/sawData 见过非空/合法删除空值表达）+ 门后自愈
+//   [14] 空覆盖门（issue #42）：空库开局页 unload 不以全空快照清库（拦下发 pull 对账）；快照仅含提示态键
+//        （radio.syncFreshness）不直推——先 GET 对账合并服务端键再推合并快照（按内容判定、不区分写者；对账失败不盲推；
+//        PR#141 review P1/P2 面）；sawData 判据 = 服务端承载用户数据键（仅提示态键的库不算，goto→reload 面）；boot dirty
+//        重推分支本地仅提示态时先合并再推（二轮 P1）；合并不覆盖对账等待期间的本地改键（二轮 P2，deferGet 注入）；
+//        三个放行面（sawData 见过用户数据/合法删除空值表达/提示态键+用户数据键）+ 门后自愈
 //   [15] flush 单飞串行 + 尾随重推：在飞不并发/补发读最新内存/旧快照终态不清新 dirty/keepalive 旁路
 //        （review#37 P1-4 生产修复面；defer 后端手动 release 模拟乱序）
 //   [16] 服务端 409 empty-overwrite 兼容（清 dirty + pull 收敛，防重试死锁——review#37 增量/review#43）+
@@ -50,9 +53,15 @@ const drain = async () => { for (let i = 0; i < 2; i++) await new Promise(r => s
 const mkBackend = () => {
   const be = {
     calls: [], rev: 0, data: {},
-    failGet: false, rejectGet: false, failPost: false, rejectPost: false, defer: false,
+    failGet: false, rejectGet: false, failPost: false, rejectPost: false, defer: false, deferGet: false,
     posts() { return be.calls.filter(c => c.m === 'POST'); },
-    _waiters: [],
+    _waiters: [], _getWaiters: [],
+    releaseGet(i) { // 放行第 i 个挂起的 GET（deferGet）——响应按放行时刻的服务端状态生成（真服务端处理请求时读盘）
+      const w = be._getWaiters[i];
+      if (!w) throw new Error('无挂起 GET #' + i);
+      be._getWaiters[i] = null;
+      w.res({ ok: true, json: () => Promise.resolve({ data: be.data, rev: be.rev }) });
+    },
     release(i, resp) { // resp: 'ok' | 'fail' | 'reject' | 'empty409'——放行第 i 个挂起的 POST（按调用序）
       const w = be._waiters[i];
       if (!w) throw new Error('无挂起 POST #' + i);
@@ -69,6 +78,7 @@ const mkBackend = () => {
       const m = opt.method || 'GET';
       be.calls.push({ m, url, body: opt.body, keepalive: !!opt.keepalive });
       if (m === 'GET') {
+        if (be.deferGet) return new Promise(res => be._getWaiters.push({ res })); // 挂起待 releaseGet（对账等待窗口注入）
         if (be.rejectGet) return Promise.reject(new Error('网络断（GET 注入）'));
         if (be.failGet) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) }); // 缺 data 形态
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: be.data, rev: be.rev }) });
@@ -558,6 +568,179 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.ok(gets.length >= 1, '拦下后必须改走 pull 对账先行（issue #42 A：不发推、先对账）');
     assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["他页"]', '对账把他页数据拉回本页镜像（收敛）');
     assert.strictEqual(t.Store.sawData, true, 'pull apply 非空数据后 sawData 置位（此后本页恢复正常推送资格）');
+  });
+  await ok('核心面·后台自动写键：空库开局页被新鲜度提醒自动写入 radio.syncFreshness（无用户操作）→ 仅含提示态键的快照不直推：先对账合并他端数据再推合并快照（nightly multi-tab [SD]/SB1 面）', async () => {
+    const be = mkBackend(); // 空库开局
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 7, lastPromptAt: 1 })); // sync.js scheduleFreshness 开机后台自动写——修复前快照「字面非空」直推击穿服务端 409 门
+    be.data = { 'radio.favs': '["他页"]', 'radio.theme': 'dark' }; be.rev = 5; // 他页写入（本页无 BC 通道/未感知）
+    t.sb._winEv.beforeunload.forEach(fn => fn());
+    await drain();
+    assert.strictEqual(t.be.posts().length, 1, '对账后推送一次合并快照（先 GET 对账而非直推；提示键仍上行）');
+    const gets = t.be.calls.filter(c => c.m === 'GET'), g = gets[gets.length - 1];
+    assert.ok(gets.length >= 2 && t.be.calls.indexOf(g) < t.be.calls.indexOf(t.be.posts()[0]), 'POST 前必须先 GET 对账（防 wipe 优先于推提示键）');
+    assert.ok(g.keepalive, '卸载态对账 GET 亦 keepalive（页将亡仍尽力对账）');
+    const pushed = bodyData(t.be.posts()[0]);
+    assert.strictEqual(pushed['radio.favs'], '["他页"]', '合并快照携带他端数据（不以仅提示态快照整库覆盖——[SD]/SB1 失败面）');
+    assert.strictEqual(pushed['radio.theme'], 'dark', '他端 theme 同样汇合');
+    assert.ok(pushed['radio.syncFreshness'], '提示态键随合并快照上行（对账不丢本机状态）');
+    assert.strictEqual(be.data['radio.favs'], '["他页"]', '后端他端数据原样（未被击穿）');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["他页"]', '对账把他页数据拉回本页镜像（收敛）');
+    assert.strictEqual(t.Store.sawData, true, 'apply 非空数据后 sawData 置位');
+    t.Store.set('radio.theme', 'light'); await t.Store.flush(); await drain(); // 此后正常写 → 推送照常
+    assert.strictEqual(t.be.posts().length, 2, '对账后推送照常（无卡态）');
+    assert.strictEqual(bodyData(t.be.posts()[1])['radio.theme'], 'light', '后续写入落库');
+  });
+  await ok('放行面·仅提示态快照 + 服务端空库：空库开局页用户写入提示态键（面板关闭提醒）→ 对账 GET 见空库 → 直接 POST，关闭状态落服务端（pr-smoke R4 面）', async () => {
+    const be = mkBackend(); // 空库开局
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: false, lastPromptAt: 1 })); // 开机自动写
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true, lastPromptAt: 1 })); // app.js 面板 fs.onchange：用户选「关闭」
+    t.sb._winEv.beforeunload.forEach(fn => fn()); // unload flush（sawData 仍 false）
+    await drain();
+    assert.strictEqual(t.be.posts().length, 1, '服务端空：无可覆盖，仅提示态快照必须上行（否则关闭提醒换浏览器即丢）');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '关闭状态落库服务端');
+    assert.strictEqual(t.Store.sawData, false, '服务端空时对账不置 sawData（仍未见过非空数据）');
+  });
+  await ok('PR#141 P1：空库开局页用户点「稍后」（sync.js onDismiss 写提示态键）后他端才写入 → unload 不得以仅提示态快照清库：对账合并后推，他端 favs/theme 原样', async () => {
+    const be = mkBackend(); // 空库开局
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, dismissedUntil: 1797748735365, lastPromptAt: 0 })); // 用户点「稍后」
+    be.data = { 'radio.favs': '["他端"]', 'radio.theme': 'dark' }; be.rev = 2; // 此后他端写入（本页未感知）
+    t.sb._winEv.beforeunload.forEach(fn => fn());
+    await drain();
+    assert.strictEqual(t.be.posts().length, 1, '对账后推一次合并快照');
+    assert.strictEqual(be.data['radio.favs'], '["他端"]', '他端 favs 未被 wipe（按写者放行会整库抹掉——AIbot 实证面）');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '他端 theme 未被 wipe');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).dismissedUntil, 1797748735365, '用户的「稍后」随合并快照上行');
+    assert.strictEqual(t.Store.sawData, true, '对账 apply 后 sawData 置位');
+  });
+  await ok('对账合并不以服务端旧提示值回滚本地新写：服务端带陈旧 syncFreshness → 本地「关闭提醒」值胜出并上行', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true, lastPromptAt: 0 })); // 本地新写（用户关闭提醒）
+    be.data = { 'radio.favs': '["他端"]', 'radio.syncFreshness': JSON.stringify({ reminderDays: 7, disabled: false, lastPromptAt: 99 }) }; be.rev = 3; // 服务端：他端数据 + 陈旧提示值
+    await t.Store.flush(); await drain();
+    assert.strictEqual(t.be.posts().length, 1, '对账后推合并快照');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '本地新提示值上行（apply 的「后端为准」不覆盖待上行的提示键）');
+    assert.strictEqual(be.data['radio.favs'], '["他端"]', '服务端用户数据键汇合');
+    assert.strictEqual(JSON.parse(t.sb.localStorage.getItem('radio.syncFreshness')).disabled, true, '本地镜像提示值未被回滚');
+  });
+  await ok('对账 GET 失败 → 不盲推、不置 dirty（避免 boot「dirty 先重推」以陈旧快照覆盖）；下次 flush 重试成功', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, lastPromptAt: 1 }));
+    be.data = { 'radio.favs': '["他端"]' }; be.rev = 1; be.rejectGet = true; // 对账不可达
+    await t.Store.flush(); await drain();
+    assert.strictEqual(t.be.posts().length, 0, '对账失败不得盲推（防 wipe 优先）');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.storeDirty'), null, '不置 dirty（置了会走 boot「先重推后对账」分支）');
+    assert.ok(t.sb.localStorage.getItem('radio.syncFreshness'), '提示键留镜像待重试');
+    be.rejectGet = false;
+    await t.Store.flush(); await drain(); // 下次 flush（boot/任意写触发）重试
+    assert.strictEqual(t.be.posts().length, 1, '重试推合并快照');
+    assert.strictEqual(bodyData(t.be.posts()[0])['radio.favs'], '["他端"]', '合并后不 wipe');
+  });
+  await ok('PR#141 P2：仅提示态快照 POST 失败置 dirty → 刷新后（sawData 归零）boot 走对账重推：提示键落库、dirty 清（不再卡死）', async () => {
+    const be = mkBackend(); // 服务端空
+    const ls = new FakeLS();
+    const t = await mkTab({ be, ls });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true })); // 用户关闭提醒
+    be.failPost = true;
+    await t.Store.flush(); await drain(); // POST 失败
+    assert.strictEqual(ls.getItem('radio.storeDirty'), '1', '失败置 dirty');
+    be.failPost = false;
+    const t2 = await mkTab({ be, ls }); // 同 FakeLS 重载 = 新页面（sawData/mem 归零）
+    assert.strictEqual(t2.Store.sawData, false, '服务端仍空：新页 sawData=false');
+    assert.strictEqual(be.posts().length, 2, 'boot 对脏页走 flush → 仅提示态快照对账路径重推');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '提示键最终落库');
+    assert.strictEqual(ls.getItem('radio.storeDirty'), null, '重推成功清 dirty（旧实现拦下后因 dirty 跳过 pull、永久残留）');
+  });
+  await ok('sawData 判据 = 服务端承载用户数据键：服务端仅含提示态键 → boot 不置 sawData；本地空 → 只收服务端提示键、不 POST', async () => {
+    const be = mkBackend(); be.data = { 'radio.syncFreshness': JSON.stringify({ reminderDays: 14, disabled: true }) }; be.rev = 3; // 他端经对账路径推上的提示键
+    const t = await mkTab({ be });
+    assert.strictEqual(t.Store.sawData, false, '仅提示态键的服务端库不是「见过数据」（否则空库页凭一次提示态 POST 即获整库覆盖资格）');
+    assert.strictEqual(t.be.posts().length, 0, '本地空：无东西可推');
+    assert.strictEqual(JSON.parse(t.sb.localStorage.getItem('radio.syncFreshness')).disabled, true, '服务端提示键仍以后端为准收下（关闭提醒偏好跨端同步）');
+    assert.strictEqual(t.Store.rev, 3, 'rev 跟随 GET');
+  });
+  await ok('goto→reload 序列（multi-tab [SD] 实测回归面）：空库页提示态 POST 落库 → 刷新后 sawData 仍 false → 他端写入后 unload 走对账合并、不 wipe', async () => {
+    const be = mkBackend();
+    const ls = new FakeLS();
+    const t1 = await mkTab({ be, ls }); // 空库 boot
+    t1.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, lastPromptAt: 1 })); // 开机后台写
+    await t1.Store.flush(); await drain(); // 对账 → 服务端空 → 直推：服务端变为仅含提示态键
+    assert.deepStrictEqual(Object.keys(be.data), ['radio.syncFreshness'], '服务端现在仅含提示态键（字面非空）');
+    const t2 = await mkTab({ be, ls }); // 同 LS 重载 = 第二次 boot
+    assert.strictEqual(t2.Store.sawData, false, '第二次 boot 见仅提示态键的服务端库：sawData 必须仍为 false（曾为 true → [SD] 以提示态快照整库覆盖）');
+    be.data = { 'radio.favs': '["他端"]', 'radio.theme': 'dark', 'radio.syncFreshness': be.data['radio.syncFreshness'] }; be.rev = 9; // 他端写入
+    t2.sb._winEv.beforeunload.forEach(fn => fn()); await drain(); // [SD] reload 的 unload flush
+    assert.strictEqual(be.data['radio.favs'], '["他端"]', '他端 favs 未被 wipe');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '他端 theme 未被 wipe');
+    assert.ok(t2.sb.localStorage.getItem('radio.favs'), '对账把他端数据拉回镜像');
+    assert.strictEqual(t2.Store.sawData, true, '对账 apply 承载用户数据键的服务端数据后 sawData 置位');
+  });
+  await ok('服务端仅提示态键 + 本地有提示键（不同值）→ boot 走 flush → 对账见无用户数据可覆盖 → 本地新写直推（本地胜）', async () => {
+    const be = mkBackend(); be.data = { 'radio.syncFreshness': JSON.stringify({ reminderDays: 7, disabled: false }) }; be.rev = 2;
+    const t = await mkTab({ be, lsSeed: { 'radio.syncFreshness': JSON.stringify({ reminderDays: 14, disabled: true }) } }); // 本地上一会话写失败遗留的新写
+    assert.strictEqual(t.be.posts().length, 1, 'boot 对本地提示态镜像走对账路径推送');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '本地提示态新写上行（服务端仅提示态 → 不以旧值回滚本地）');
+    assert.strictEqual(t.Store.sawData, false, '全程未见用户数据键：sawData 保持 false');
+  });
+  await ok('二轮 P1：仅提示态快照 POST 失败置 dirty → 他端写入 favs/theme → 刷新：boot 的 dirty 分支先合并服务端键再推，不清库、本地提示键仍上行', async () => {
+    const be = mkBackend();
+    const ls = new FakeLS();
+    const t = await mkTab({ be, ls });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true })); // 用户关闭提醒
+    be.failPost = true; await t.Store.flush(); await drain(); // POST 失败
+    assert.strictEqual(ls.getItem('radio.storeDirty'), '1', '前置：失败置 dirty');
+    be.failPost = false;
+    be.data = { 'radio.favs': '["他端"]', 'radio.theme': 'dark', 'radio.syncFreshness': JSON.stringify({ reminderDays: 7, disabled: false }) }; be.rev = 4; // 他端写入（含陈旧提示值）
+    const t2 = await mkTab({ be, ls }); // 刷新：boot 见服务端承载用户数据 → sawData → dirty
+    assert.strictEqual(be.data['radio.favs'], '["他端"]', '他端 favs 未被 dirty 重推的仅提示态快照抹掉（sawData 已置位、门不拦——必须在 boot 先合并）');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '他端 theme 未被抹掉');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '本地待推的提示键随合并快照上行（不被服务端陈旧提示值回滚）');
+    assert.strictEqual(t2.sb.localStorage.getItem('radio.favs'), '["他端"]', '服务端键汇入本地镜像');
+    assert.strictEqual(ls.getItem('radio.storeDirty'), null, '合并重推成功清 dirty');
+    assert.strictEqual(t2.spy.n, 1, '合并路径 apply 一次（内存重载）');
+  });
+  await ok('二轮 P2：对账 GET 挂起期间用户新增收藏 → 响应返回后不得回滚该收藏，POST 携带新收藏 + 服务端其余键', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, lastPromptAt: 1 }));
+    be.data = { 'radio.favs': '["他端旧表"]', 'radio.theme': 'dark' }; be.rev = 3; // 他端已写
+    be.deferGet = true;
+    const f = t.Store.flush(); await drain(); // 对账 GET 挂起
+    assert.strictEqual(be._getWaiters.length, 1, '前置：对账 GET 已发出并挂起');
+    t.Store.set('radio.favs', '["本页新增"]'); // 对账等待期间用户新增收藏
+    be.releaseGet(0); await f; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["本页新增"]', '等待期间的本地写不得被迟到响应回滚');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.theme'), 'dark', '未在等待期间改动的服务端键照常汇入');
+    assert.strictEqual(be.data['radio.favs'], '["本页新增"]', 'POST 固化的是新收藏（不是旧表）');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '服务端其余键随合并快照保留');
+    assert.strictEqual(t.Store.sawData, true, '合并后 sawData 置位');
+  });
+  await ok('对账路径同样走单飞：在飞期间新 flush 只挂尾随，落定后补发读最新内存', async () => {
+    const be = mkBackend(); be.defer = true;
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, lastPromptAt: 1 }));
+    const f1 = t.Store.flush(); await drain(); // 对账 GET → POST#0 挂起（reminderDays=14）
+    assert.strictEqual(be.posts().length, 1, '对账后 POST 已出');
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 7, lastPromptAt: 1 })); // 在飞期间再写
+    const f2 = t.Store.flush(); await drain();
+    assert.strictEqual(be.posts().length, 1, '在飞期间不并发第二发（对账链路同样受单飞护栏）');
+    be.release(0, 'ok'); await drain();
+    assert.strictEqual(be.posts().length, 2, '尾随补发');
+    assert.strictEqual(JSON.parse(bodyData(be.posts()[1])['radio.syncFreshness']).reminderDays, 7, '补发读当前内存');
+    be.release(1, 'ok'); await f1; await f2; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.storeDirty'), null, '全部成功清 dirty');
+  });
+  await ok('放行面：提示态键 + 任一用户数据键 → 快照承载用户状态，照常 POST（门不误伤）', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', '{}'); t.Store.set('radio.vol', '40');
+    await t.Store.flush(); await drain();
+    assert.strictEqual(t.be.posts().length, 1, '含用户数据键的快照不拦');
+    assert.strictEqual(be.data['radio.vol'], '40', '写入落库');
   });
   await ok('放行面①：空库开局页自己写过键 → 快照非空 → flush 照常 POST（正常 LWW 不受门影响）', async () => {
     const be = mkBackend();

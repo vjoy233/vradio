@@ -24,6 +24,14 @@ const Store = {
   inflight: false, trailing: false, // flush 单飞串行 + 尾随重推（review#37 P1-4，见 flush 注释）
   KEYS: ['radio.favs', 'radio.recents', 'radio.health', 'radio.cfg', 'radio.songs', 'radio.volperst', 'radio.srcmem2',
     'radio.vol', 'radio.view', 'radio.showdead', 'radio.theme', 'radio.baseline', 'radio.baselineProg', 'radio.syncFreshness'],
+  // 空覆盖门的「提示态」键：只含本机提示时序/偏好、不承载可覆盖他端的用户数据（sync.js scheduleFreshness 的新鲜度
+  // 提醒：开机后台自动写 lastPromptAt，用户点「稍后」/面板关闭提醒也写同一键）。快照仅含这些键且本页从未见过承载
+  // 用户数据键的服务端数据时，不得直接全量 POST——服务端 409 门只拦字面全空，会接受并抹掉他端 favs/theme
+  // （nightly multi-tab [SD]/SB1 回归先例；PR#141 review P1：按写者放行「用户写过提示键」同样会 wipe）。flush 对该态
+  // 改走「先 GET 对账合并再推」（见 flush / _reconcileHint），按快照**内容**判定、不区分写者；服务端仅含提示态键的
+  // 库同样不构成 sawData（见 carries）。
+  // ⚠ 新增「开机自动写」的 radio.* 键须同步登记此处，否则空库开局页会以它为唯一键的快照直推
+  HINT_KEYS: ['radio.syncFreshness'],
 
   get dirty() { return localStorage.getItem('radio.storeDirty') === '1'; }, // 持久化标记（非白名单元键，原生读写防自触发推送）
   set dirty(v) { try { v ? localStorage.setItem('radio.storeDirty', '1') : localStorage.removeItem('radio.storeDirty'); } catch (_) {} },
@@ -50,6 +58,11 @@ const Store = {
   }, // 写放大护栏：音量条拖动等连续写攒批
 
   snapshot() { const o = {}; for (const k of this.KEYS) { const v = localStorage.getItem(k); if (v != null) o[k] = v; } return o; },
+  // 快照/服务端 data 是否「承载用户数据键」= 含任一非提示态键。空覆盖门与 sawData 的统一判据：仅提示态键（HINT_KEYS）
+  // 的集合视同全空——它不是可被 wipe 的用户数据，也不能授予本页推送资格（服务端仅含提示态键时 boot 不得置 sawData，
+  // 否则 goto→reload 这类序列会让空库页凭一次提示态 POST 变成「见过数据」的页、随后以提示态快照整库覆盖他端——
+  // PR#141 对账路径实测回归面）
+  carries(o) { return Object.keys(o || {}).some(k => !this.HINT_KEYS.includes(k)); },
 
   async boot() { // App.boot 尾部异步调用：镜像先行渲染（首屏不等网络），此处才与后端对账（外部 review P1-3）
     if (!location.protocol.startsWith('http')) return;
@@ -59,12 +72,18 @@ const Store = {
       this.readFailed = false;
       this.mode = 'server'; this.rev = r.rev || 0;
       const data = r.data;
-      if (!Object.keys(data).length) { // 首次迁移：镜像作初始快照静默推上去（老用户无感）
-        if (Object.keys(this.snapshot()).length) await this.flush();
-        return;
+      if (!this.carries(data)) { // 服务端不承载用户数据键（空库 或 仅提示态键）：不置 sawData（见 carries 注释）
+        if (Object.keys(this.snapshot()).length) { await this.flush(); return; } // 本地有镜像 → 首次迁移/提示态推送（提示态走对账路径，本地新写胜）
+        this.apply(data); return; // 本地空：只收服务端提示键（关闭提醒等偏好跨端同步），不获推送资格
       }
-      this.sawData = true; // 本页已知服务端非空（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
-      if (this.dirty) return this.flush(); // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
+      this.sawData = true; // 本页已知服务端承载用户数据（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
+      if (this.dirty) { // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
+        if (this.carries(this.snapshot())) return this.flush(); // 本地有用户数据键 = 失败期写待保护，先重推不 apply（镜像较新不回滚）
+        // 本地仅提示态/全空 = 无用户数据待保护：先合并服务端键再推。直接重推会以仅提示态快照整库覆盖他端（sawData 已置位，
+        // flush 门不再拦）——PR#141 review 二轮 P1
+        this._mergeServer(data, this.snapshot());
+        return this.flush();
+      }
       this.apply(data);
     } catch (_) { this.readFailed = true; } // 后端不可用：留 local 模式；只在后续实际写入时置 dirty，不能回推只读旧镜像
   },
@@ -81,7 +100,7 @@ const Store = {
      整表重渲，打断滚动/阅读（AIbot P3-3）；其余键变化才走 App.applyServerStore 内存重载 */
   apply(data) {
     if (!this.mem) this.mem = this.snapshot(); // init 未走的直调 apply：懒初始化（此时镜像即内存基线）
-    if (data && Object.keys(data).length) this.sawData = true; // 拉到非空数据即「见过」（pull 链同置，issue #42 门放行证据）
+    if (this.carries(data)) this.sawData = true; // 拉到承载用户数据键的服务端数据即「见过」（pull 链同置，issue #42 门放行证据；仅提示态键不算，见 carries）
     let changed = false;
     const diff = [];
     for (const k of this.KEYS) {
@@ -97,27 +116,46 @@ const Store = {
     return changed;
   },
 
+  /* 对账合并（_reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
+     重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚；
+     ② 自 snap（对账请求发出时的快照）之后被本地改过的键：用户在对账等待期间新增的收藏等不得被迟到响应覆盖，随后 POST
+     固化成丢失（PR#141 review 二轮 P2）。snap = 当前快照时（boot 分支无等待窗口）② 自然为空。推上去的是「服务端键 +
+     本地新写」的合并快照 */
+  _mergeServer(data, snap) {
+    const merged = Object.assign({}, data), now = this.snapshot();
+    for (const k of this.KEYS) if (now[k] !== snap[k] || (now[k] != null && this.HINT_KEYS.includes(k))) delete merged[k];
+    this.apply(merged);
+  },
+
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
     clearTimeout(this.pend); // 他页重拉后本页 pending flush 的是新内存，不压他页改动）
     if (this.mode !== 'server') return;
-    // 空覆盖门（issue #42 A）：空库态开局的页（快照全空 + 从未见过非空服务端数据——跨实例无 BC 通道，
-    // unload/visibility 触发的 flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是
-    // last-write-wins（LWW 建立在双方都有数据上）而是 wipe；合法删除语义靠值表达（收藏清空 = favs
-    // '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态（App 侧无任何「删 radio.* 键」路径）。
-    // 此态改走 pull 对账先行、不上推；dirty 态静默返回（pull 的 dirty 分支会回调 flush 成环，且该组合
-    // 业务不可达——置 dirty 的前提是有失败期写、有写快照即非全空）
-    const gate = this.snapshot();
-    if (!Object.keys(gate).length && !this.sawData) {
-      // 拦下后改走 pull 对账（他端数据拉回镜像、sawData 置位恢复正常推送资格）。⚠ 该 pull 是
-      // fire-and-forget：unload/切后台窗口内浏览器可能取消在途 fetch——「拉回他页数据」是 best-effort
-      // 而非可靠保证（review#43 P2）；防 wipe 是硬保证（POST 已拦下），对账兜底靠下次 boot 重拉收敛
-      if (!this.dirty) this.pull();
-      return;
+    // 空覆盖门（issue #42 A）：空库态开局的页（从未见过承载用户数据键的服务端数据——跨实例无 BC 通道，unload/visibility 触发的
+    // flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是 last-write-wins（LWW 建立在双方都有数据上）
+    // 而是 wipe；合法删除语义靠值表达（收藏清空 = favs '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态
+    // （App 侧无任何「删 radio.* 键」路径）。快照仅含提示态键 HINT_KEYS 的与此同罪：服务端 409 门只拦字面全空。
+    const snap = this.snapshot(), keys = Object.keys(snap);
+    if (!this.sawData && !this.carries(snap)) { // 快照不承载任何用户数据键（全空 或 仅提示态键）
+      if (!keys.length) { // 全空：改走 pull 对账先行、不上推；dirty 态静默返回（pull 的 dirty 分支会回调 flush 成环）
+        // ⚠ 该 pull 是 fire-and-forget：unload/切后台窗口内浏览器可能取消在途 fetch——「拉回他页数据」是 best-effort
+        // 而非可靠保证（review#43 P2）；防 wipe 是硬保证（POST 已拦下），对账兜底靠下次 boot 重拉收敛
+        if (!this.dirty) this.pull();
+        return;
+      }
+      // 仅提示态键（无论写者是后台自动任务还是用户点「稍后」/面板关闭——「写过提示键」不是「见过服务端数据」的证据，
+      // PR#141 review P1）：不得直接 POST，改为先对账合并再推——服务端承载用户数据键则 apply 合并后 POST 合并快照（安全 LWW），
+      // 空或仅提示态则直接 POST（无可覆盖）；GET 失败不盲推、不置 dirty（置 dirty 会走 boot「dirty 先重推后对账」分支，以陈旧
+      // 快照覆盖服务端），提示键留镜像、下次 boot/flush 自然重试。hint-only + dirty 态同样走此路径重推（PR#141 review P2）
+      return this._serial(ka => this._reconcileHint(snap, ka), keepalive);
     }
+    return this._serial(ka => this._postSnapshot(ka), keepalive);
+  },
+
+  async _serial(fn, keepalive) { // flush 的单飞壳：keepalive 直发 / 普通走 inflight 串行 + 尾随重推
     // keepalive（unload/切后台）直发，不进单飞状态机：页将亡，排队等价确定丢写；并行旧 POST 至多造成
     // 一次显式 last-write-wins 退化，优于静默丢改动。组合边界（review#37 增量/#43 P2）：旧普通 POST、
     // keepalive 快照、尾随重推三者完成顺序不定 = 最后完成者胜——显式 LWW 退化，测试冻结见 [15] 乱序矩阵
-    if (keepalive) return this._postSnapshot(true);
+    if (keepalive) return fn(true);
     // 单飞串行 + 尾随重推（review#37 P1-4）：flush 无并发护栏时，乱序响应会让「旧快照的迟到成功」清掉新
     // 改动的 dirty 资格——flush A（旧快照）在飞 → 本地再改 → flush B 失败置 dirty → A 迟到成功把 dirty 清掉，
     // 本地较新却失去重推资格，下次启动被后端旧值回滚。改为一飞一队：在飞期间新 flush 只挂尾随标记，
@@ -125,11 +163,22 @@ const Store = {
     if (this.inflight) { this.trailing = true; return; }
     this.inflight = true;
     try {
-      await this._postSnapshot(false);
+      await fn(false);
     } finally {
       this.inflight = false;
       if (this.trailing) { this.trailing = false; this.flush(); }
     }
+  },
+
+  async _reconcileHint(snap, keepalive) { // 仅提示态快照的首推：先对账合并服务端已有键再推（防 wipe 优先于提示键及时上行）
+    try {
+      const r = await fetch('/api/store', { keepalive: !!keepalive }).then(x => x.json());
+      if (!r || typeof r.data !== 'object' || !r.data || Array.isArray(r.data)) throw new Error('store read failed');
+      this.rev = r.rev || this.rev;
+      if (this.carries(r.data)) this._mergeServer(r.data, snap); // 服务端承载用户数据键：合并后推（本地提示键 + 等待期间的本地改键不参与 apply）
+      // 服务端空 或 仅提示态键：无可覆盖，本地提示键是新写（本地胜、不对账），直接 POST
+    } catch (_) { return; } // 对账失败：不盲推（防 wipe 优先），提示键留镜像待下次 boot/flush 重试
+    return this._postSnapshot(keepalive);
   },
 
   async _postSnapshot(keepalive) { // 单次 POST（flush 的受护栏主体；快照在此刻现读——补发读最新内存）

@@ -759,7 +759,10 @@ http.createServer((req, res) => {
           clean[k] = v;
         }
         // 空覆盖防呆与读盘检查均在 storeQ 中执行，避免并发请求绕过保护。
-        storeWrite(clean).then(r => json(r.status || (r.ok ? 200 : 500), r)); // 队列内读盘/空覆盖判定；错误响应不含 data
+        // 队列内读盘/空覆盖判定；错误响应不含 data。状态码只认显式 status（读盘失败/rev 耗尽 500、空覆盖 409）；
+        // 普通写盘失败是 200 {ok:false}（客户端按体 r.ok 置 dirty 重推的「临时错误通道」，与 /api/quality 同口径，
+        // soak 零 5xx = 零持续丢写预算建立在此）——bf79ba7 兜底 (r.ok ? 200 : 500) 误把它推成 500，drills 回归
+        storeWrite(clean).then(r => json(r.status || 200, r));
       });
       return;
     }

@@ -248,13 +248,16 @@ function rollback(dir, opts) {
   });
 }
 // 回收不再被指针引用的旧代。必须显式调用；指针换过的一小时内不动，给仍持旧指针的读者留余量。
-// 指针读不懂时不知道哪些代仍被引用，什么都不删。
+// 指针读不懂或引用全部不可读时不知道哪些代是恢复材料，保持全部代不动。
 function prune(dir, opts) {
   return withLock(dir, opts && opts.lockWaitMs != null ? opts.lockWaitMs : LOCK_WAIT_MS, () => {
     const pointer = pointerOf(dir);
-    if (!pointer || pointer.v !== 1 || typeof pointer.current !== 'string') return {removed: [], skipped: 'pointer-invalid'};
+    const validPointer = pointer && pointer.v === 1 && typeof pointer.current === 'string' && HEX64.test(pointer.current) &&
+      (pointer.previous == null || typeof pointer.previous === 'string' && HEX64.test(pointer.previous));
+    if (!validPointer) return {removed: [], skipped: 'pointer-invalid'};
     if (Date.now() - fs.statSync(path.join(dir,'current.json')).mtimeMs < (opts && opts.graceMs != null ? opts.graceMs : PRUNE_GRACE_MS)) return {removed: [], skipped: 'pointer-recent'};
-    const keep = new Set([pointer.current, pointer.previous]), removed = [];
+    if (!readSnapshot(dir,pointer.current) && !(pointer.previous != null && readSnapshot(dir,pointer.previous))) return {removed: [], skipped: 'snapshots-unreadable'};
+    const keep = new Set(pointer.previous == null ? [pointer.current] : [pointer.current,pointer.previous]), removed = [];
     for (const f of fs.readdirSync(dir)) if (HEX64.test(f) && !keep.has(f) && fs.statSync(path.join(dir,f)).isDirectory()) { fs.rmSync(path.join(dir,f), {recursive:true, force:true}); removed.push(f); }
     return {removed};
   });

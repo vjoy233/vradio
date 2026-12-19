@@ -80,6 +80,34 @@ try {
  assert.deepStrictEqual(P.prune(gc),{removed:[cSha]}); assert(!fs.existsSync(path.join(gc,cSha))); assert.strictEqual(P.load(gc).manifest.sha256,first);
  fs.writeFileSync(path.join(gc,'current.json'),'{bad');
  assert.deepStrictEqual(P.prune(gc),{removed:[],skipped:'pointer-invalid'}); assert(fs.existsSync(path.join(gc,second)),'指针读不懂时不得删任何代');
+ // —— prune 只认可完整指针且至少一份引用快照可读；否则保留所有代，避免把恢复材料全删 ——
+ const setPointer=(dir,p)=>{ const f=path.join(dir,'current.json'); fs.writeFileSync(f,JSON.stringify(p)); fs.utimesSync(f,past,past); };
+ const hexGens=dir=>fs.readdirSync(dir).filter(f=>/^[a-f0-9]{64}$/.test(f)).sort();
+ const allGens=[first,second,cSha].sort(), absent='f'.repeat(64); assert(!allGens.includes(absent));
+ const badGc=path.join(root,'gc-bad-pointer'); P.publish(badGc,c); P.publish(badGc,b); P.publish(badGc,a);
+ for (const [p,label] of [
+   [{v:1,current:'broken',previous:null},'current 格式无效'],
+   [{v:1,current:'broken',previous:first},'current 格式无效且 previous 有效'],
+   [{v:1,current:123,previous:null},'current 类型无效'],
+   [{v:1,current:first,previous:'bad'},'previous 格式无效'],
+   [{v:1,current:first,previous:123},'previous 类型无效'],
+   [{v:1,current:first,previous:[second]},'previous 数组无效'],
+   [{v:1,current:first,previous:{}}, 'previous 对象无效']
+ ]) { setPointer(badGc,p); assert.deepStrictEqual(P.prune(badGc),{removed:[],skipped:'pointer-invalid'},label); assert.deepStrictEqual(hexGens(badGc),allGens,label+'：不得删任何代'); }
+ setPointer(badGc,{v:1,current:first}); assert.deepStrictEqual(P.prune(badGc).removed.sort(),[second,cSha].sort()); assert.deepStrictEqual(hexGens(badGc),[first],'缺省 previous 是合法结构，只保留 current');
+ const missingGc=path.join(root,'gc-missing-ref'); P.publish(missingGc,c); P.publish(missingGc,b); P.publish(missingGc,a);
+ setPointer(missingGc,{v:1,current:absent,previous:null});
+ assert.deepStrictEqual(P.prune(missingGc),{removed:[],skipped:'snapshots-unreadable'}); assert.deepStrictEqual(hexGens(missingGc),allGens,'引用不存在且无回退：不得删任何代');
+ const brokenGc=path.join(root,'gc-broken-ref'); P.publish(brokenGc,c); P.publish(brokenGc,b); P.publish(brokenGc,a);
+ fs.writeFileSync(path.join(brokenGc,cSha,'radio-discovery.json'),'broken'); setPointer(brokenGc,{v:1,current:cSha,previous:absent});
+ assert.deepStrictEqual(P.prune(brokenGc),{removed:[],skipped:'snapshots-unreadable'}); assert.deepStrictEqual(hexGens(brokenGc),allGens,'current 损坏且 previous 不存在：不得删任何代');
+ const fallbackGc=path.join(root,'gc-fallback'); P.publish(fallbackGc,c); P.publish(fallbackGc,b); P.publish(fallbackGc,a); setPointer(fallbackGc,{v:1,current:absent,previous:first});
+ assert.deepStrictEqual(P.prune(fallbackGc).removed.sort(),[second,cSha].sort()); assert.deepStrictEqual(hexGens(fallbackGc),[first],'有有效 previous 时只删未引用旧代'); assert.strictEqual(P.load(fallbackGc).manifest.sha256,first);
+ const fallbackBrokenGc=path.join(root,'gc-fallback-broken'); P.publish(fallbackBrokenGc,c); P.publish(fallbackBrokenGc,b); P.publish(fallbackBrokenGc,a);
+ fs.writeFileSync(path.join(fallbackBrokenGc,cSha,'radio-discovery.json'),'broken'); setPointer(fallbackBrokenGc,{v:1,current:cSha,previous:first});
+ assert.deepStrictEqual(P.prune(fallbackBrokenGc),{removed:[second]}); assert.deepStrictEqual(hexGens(fallbackBrokenGc),[first,cSha].sort(),'坏 current 与有效 previous 都保留，只删未引用旧代'); assert.strictEqual(P.load(fallbackBrokenGc).manifest.sha256,first);
+ const nullGc=path.join(root,'gc-null-previous'); P.publish(nullGc,c); P.publish(nullGc,b); P.publish(nullGc,a); setPointer(nullGc,{v:1,current:first,previous:null});
+ assert.deepStrictEqual(P.prune(nullGc).removed.sort(),[second,cSha].sort()); assert.deepStrictEqual(hexGens(nullGc),[first],'previous:null 是合法结构，只保留有效 current');
  // —— 回滚：指针切回上一代、当前代降为回退位；再调一次即回到回滚前 ——
  const rb=path.join(root,'rb'), ptr=()=>JSON.parse(fs.readFileSync(path.join(rb,'current.json'),'utf8'));
  P.publish(rb,a); P.publish(rb,b);

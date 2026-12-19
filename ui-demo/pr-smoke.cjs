@@ -171,13 +171,14 @@ async function run(chromium) {
     await rp.evaluate(() => Sync.scheduleFreshness());
     check('R1 刷新后冷却期不重复提醒', await rp.evaluate(p => document.getElementById('toast').hidden && JSON.parse(Store.get('radio.syncFreshness')).lastPromptAt === p, promptAt));
     // 仅清除提示冷却，模拟下一次到期；不修改成功事实。
-    await rp.evaluate(() => { const p = JSON.parse(Store.get('radio.syncFreshness')); p.lastPromptAt = 0; Store.set('radio.syncFreshness', JSON.stringify(p), { auto: true }); Sync.scheduleFreshness(); }); // auto：模拟冷却到期非用户操作，不授予写者侧推送资格
+    await rp.evaluate(() => { const p = JSON.parse(Store.get('radio.syncFreshness')); p.lastPromptAt = 0; Store.set('radio.syncFreshness', JSON.stringify(p)); Sync.scheduleFreshness(); });
     await rp.getByRole('button', { name: '稍后' }).click();
     const dismissed = await rp.evaluate(() => JSON.parse(Store.get('radio.syncFreshness')).dismissedUntil);
     const factAfter = await (await rc.request.get(base + 'api/freshness')).json();
     check('R2 稍后只记录延期，不发同步也不更改服务端成功事实', dismissed > Date.now() && syncPosts === 0 && JSON.stringify(factBefore) === JSON.stringify(factAfter));
-    // 先 reload：清掉 R2「稍后」点击留下的写者侧资格（Store.userActed），使 R4 的放行证据只剩下面这一次面板用户写
-    await rp.reload(); await quietBoot(rp); await waitBoot(rp);
+    // R3/R4 验证的是关闭状态经服务端跨刷新/跨上下文恢复的端到端链路。注意此时服务端已非空（R0 开机自动写的提示态键
+    // 经 store.js「仅提示态快照先对账再推」路径上行）→ 本页 sawData=true，面板写的放行证据是 sawData 而非空覆盖门特例；
+    // 「空库页仅提示态快照不得直推、须先对账合并」的语义由 test/store.js [14] 覆盖（PR#141 review P3）
     await rp.click('#sideManage'); await rp.click('#mTabD'); await rp.selectOption('#freshnessSetting', 'off');
     await rp.waitForFunction(() => JSON.parse(Store.get('radio.syncFreshness')).disabled === true);
     await rp.evaluate(() => Store.flush());

@@ -59,7 +59,7 @@ const Sync = {
     const state = Freshness.state(pref, fact, now);
     if (!state.prompt) return;
     this.freshnessShown = true;
-    Store.set('radio.syncFreshness', JSON.stringify(Freshness.markPrompted(pref, now)), { auto: true }); // auto：开机后台写（无用户操作），不授予空覆盖门推送资格；下方「稍后」是用户点击、不传
+    Store.set('radio.syncFreshness', JSON.stringify(Freshness.markPrompted(pref, now)));
     App.toast(state.age === 'unknown' ? '电台数据更新时间未知，请手动检查' : '电台数据已有一段时间未同步', {
       ms: 0, action: { label: '立即同步', fn: () => this.doSync() }, dismiss: '稍后',
       onDismiss: () => Store.set('radio.syncFreshness', JSON.stringify(Freshness.markDismissed(Store.get('radio.syncFreshness'), Date.now()))),

@@ -21,7 +21,8 @@
 //   [13] 首次迁移：后端空 + 本地有镜像 → boot 静默 flush 推上去（老用户无感）
 //   [14] 空覆盖门（issue #42）：空库开局页 unload 不以全空快照清库（拦下发 pull 对账）；快照仅含提示态键
 //        （radio.syncFreshness）不直推——先 GET 对账合并服务端键再推合并快照（按内容判定、不区分写者；对账失败不盲推；
-//        PR#141 review P1/P2 面）；sawData 判据 = 服务端承载用户数据键（仅提示态键的库不算，goto→reload 面）；
+//        PR#141 review P1/P2 面）；sawData 判据 = 服务端承载用户数据键（仅提示态键的库不算，goto→reload 面）；boot dirty
+//        重推分支本地仅提示态时先合并再推（二轮 P1）；合并不覆盖对账等待期间的本地改键（二轮 P2，deferGet 注入）；
 //        三个放行面（sawData 见过用户数据/合法删除空值表达/提示态键+用户数据键）+ 门后自愈
 //   [15] flush 单飞串行 + 尾随重推：在飞不并发/补发读最新内存/旧快照终态不清新 dirty/keepalive 旁路
 //        （review#37 P1-4 生产修复面；defer 后端手动 release 模拟乱序）
@@ -52,9 +53,15 @@ const drain = async () => { for (let i = 0; i < 2; i++) await new Promise(r => s
 const mkBackend = () => {
   const be = {
     calls: [], rev: 0, data: {},
-    failGet: false, rejectGet: false, failPost: false, rejectPost: false, defer: false,
+    failGet: false, rejectGet: false, failPost: false, rejectPost: false, defer: false, deferGet: false,
     posts() { return be.calls.filter(c => c.m === 'POST'); },
-    _waiters: [],
+    _waiters: [], _getWaiters: [],
+    releaseGet(i) { // 放行第 i 个挂起的 GET（deferGet）——响应按放行时刻的服务端状态生成（真服务端处理请求时读盘）
+      const w = be._getWaiters[i];
+      if (!w) throw new Error('无挂起 GET #' + i);
+      be._getWaiters[i] = null;
+      w.res({ ok: true, json: () => Promise.resolve({ data: be.data, rev: be.rev }) });
+    },
     release(i, resp) { // resp: 'ok' | 'fail' | 'reject' | 'empty409'——放行第 i 个挂起的 POST（按调用序）
       const w = be._waiters[i];
       if (!w) throw new Error('无挂起 POST #' + i);
@@ -71,6 +78,7 @@ const mkBackend = () => {
       const m = opt.method || 'GET';
       be.calls.push({ m, url, body: opt.body, keepalive: !!opt.keepalive });
       if (m === 'GET') {
+        if (be.deferGet) return new Promise(res => be._getWaiters.push({ res })); // 挂起待 releaseGet（对账等待窗口注入）
         if (be.rejectGet) return Promise.reject(new Error('网络断（GET 注入）'));
         if (be.failGet) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) }); // 缺 data 形态
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: be.data, rev: be.rev }) });
@@ -677,6 +685,39 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.be.posts().length, 1, 'boot 对本地提示态镜像走对账路径推送');
     assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '本地提示态新写上行（服务端仅提示态 → 不以旧值回滚本地）');
     assert.strictEqual(t.Store.sawData, false, '全程未见用户数据键：sawData 保持 false');
+  });
+  await ok('二轮 P1：仅提示态快照 POST 失败置 dirty → 他端写入 favs/theme → 刷新：boot 的 dirty 分支先合并服务端键再推，不清库、本地提示键仍上行', async () => {
+    const be = mkBackend();
+    const ls = new FakeLS();
+    const t = await mkTab({ be, ls });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, disabled: true })); // 用户关闭提醒
+    be.failPost = true; await t.Store.flush(); await drain(); // POST 失败
+    assert.strictEqual(ls.getItem('radio.storeDirty'), '1', '前置：失败置 dirty');
+    be.failPost = false;
+    be.data = { 'radio.favs': '["他端"]', 'radio.theme': 'dark', 'radio.syncFreshness': JSON.stringify({ reminderDays: 7, disabled: false }) }; be.rev = 4; // 他端写入（含陈旧提示值）
+    const t2 = await mkTab({ be, ls }); // 刷新：boot 见服务端承载用户数据 → sawData → dirty
+    assert.strictEqual(be.data['radio.favs'], '["他端"]', '他端 favs 未被 dirty 重推的仅提示态快照抹掉（sawData 已置位、门不拦——必须在 boot 先合并）');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '他端 theme 未被抹掉');
+    assert.strictEqual(JSON.parse(be.data['radio.syncFreshness']).disabled, true, '本地待推的提示键随合并快照上行（不被服务端陈旧提示值回滚）');
+    assert.strictEqual(t2.sb.localStorage.getItem('radio.favs'), '["他端"]', '服务端键汇入本地镜像');
+    assert.strictEqual(ls.getItem('radio.storeDirty'), null, '合并重推成功清 dirty');
+    assert.strictEqual(t2.spy.n, 1, '合并路径 apply 一次（内存重载）');
+  });
+  await ok('二轮 P2：对账 GET 挂起期间用户新增收藏 → 响应返回后不得回滚该收藏，POST 携带新收藏 + 服务端其余键', async () => {
+    const be = mkBackend();
+    const t = await mkTab({ be });
+    t.Store.set('radio.syncFreshness', JSON.stringify({ reminderDays: 14, lastPromptAt: 1 }));
+    be.data = { 'radio.favs': '["他端旧表"]', 'radio.theme': 'dark' }; be.rev = 3; // 他端已写
+    be.deferGet = true;
+    const f = t.Store.flush(); await drain(); // 对账 GET 挂起
+    assert.strictEqual(be._getWaiters.length, 1, '前置：对账 GET 已发出并挂起');
+    t.Store.set('radio.favs', '["本页新增"]'); // 对账等待期间用户新增收藏
+    be.releaseGet(0); await f; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["本页新增"]', '等待期间的本地写不得被迟到响应回滚');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.theme'), 'dark', '未在等待期间改动的服务端键照常汇入');
+    assert.strictEqual(be.data['radio.favs'], '["本页新增"]', 'POST 固化的是新收藏（不是旧表）');
+    assert.strictEqual(be.data['radio.theme'], 'dark', '服务端其余键随合并快照保留');
+    assert.strictEqual(t.Store.sawData, true, '合并后 sawData 置位');
   });
   await ok('对账路径同样走单飞：在飞期间新 flush 只挂尾随，落定后补发读最新内存', async () => {
     const be = mkBackend(); be.defer = true;

@@ -77,7 +77,13 @@ const Store = {
         this.apply(data); return; // 本地空：只收服务端提示键（关闭提醒等偏好跨端同步），不获推送资格
       }
       this.sawData = true; // 本页已知服务端承载用户数据（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
-      if (this.dirty) return this.flush(); // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
+      if (this.dirty) { // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
+        if (this.carries(this.snapshot())) return this.flush(); // 本地有用户数据键 = 失败期写待保护，先重推不 apply（镜像较新不回滚）
+        // 本地仅提示态/全空 = 无用户数据待保护：先合并服务端键再推。直接重推会以仅提示态快照整库覆盖他端（sawData 已置位，
+        // flush 门不再拦）——PR#141 review 二轮 P1
+        this._mergeServer(data, this.snapshot());
+        return this.flush();
+      }
       this.apply(data);
     } catch (_) { this.readFailed = true; } // 后端不可用：留 local 模式；只在后续实际写入时置 dirty，不能回推只读旧镜像
   },
@@ -108,6 +114,17 @@ const Store = {
     }
     if (diff.some(k => k !== 'radio.baselineProg')) App.applyServerStore();
     return changed;
+  },
+
+  /* 对账合并（_reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
+     重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚；
+     ② 自 snap（对账请求发出时的快照）之后被本地改过的键：用户在对账等待期间新增的收藏等不得被迟到响应覆盖，随后 POST
+     固化成丢失（PR#141 review 二轮 P2）。snap = 当前快照时（boot 分支无等待窗口）② 自然为空。推上去的是「服务端键 +
+     本地新写」的合并快照 */
+  _mergeServer(data, snap) {
+    const merged = Object.assign({}, data), now = this.snapshot();
+    for (const k of this.KEYS) if (now[k] !== snap[k] || (now[k] != null && this.HINT_KEYS.includes(k))) delete merged[k];
+    this.apply(merged);
   },
 
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
@@ -158,11 +175,8 @@ const Store = {
       const r = await fetch('/api/store', { keepalive: !!keepalive }).then(x => x.json());
       if (!r || typeof r.data !== 'object' || !r.data || Array.isArray(r.data)) throw new Error('store read failed');
       this.rev = r.rev || this.rev;
-      if (this.carries(r.data)) { // 服务端承载用户数据键：合并后推。本地提示键是待上行的新写，不参与 apply（apply 的「后端为准」只针对服务端承载的用户数据键）
-        const merged = Object.assign({}, r.data);
-        for (const k of this.HINT_KEYS) if (snap[k] != null) delete merged[k];
-        this.apply(merged); // → sawData 置位；服务端键汇入镜像，随下方 POST 一起上行
-      } // 服务端空 或 仅提示态键：无可覆盖，本地提示键是新写（本地胜、不对账），直接 POST
+      if (this.carries(r.data)) this._mergeServer(r.data, snap); // 服务端承载用户数据键：合并后推（本地提示键 + 等待期间的本地改键不参与 apply）
+      // 服务端空 或 仅提示态键：无可覆盖，本地提示键是新写（本地胜、不对账），直接 POST
     } catch (_) { return; } // 对账失败：不盲推（防 wipe 优先），提示键留镜像待下次 boot/flush 重试
     return this._postSnapshot(keepalive);
   },

@@ -16,6 +16,8 @@
 //   [10] 跨页 last-write-wins（后推者胜）+ 同值幂等不重渲（P3-3 面）
 //   [10b] 同浏览器双标签共享 FakeLS：他页直写共享镜像后本页内存基线重载（review#37 P1-2 生产修复面）
 //   [10c] 跨浏览器（独立 LS/无 BC）：显式 pull 对账收敛 LWW
+//   [10d] pull GET→apply 窗口（issue #144）：等待期间本地写不被迟到响应回滚、debounce flush 携带新写并保留服务端其余键；
+//         baselineProg 仅进度变化不触发重载的既有分支在 _mergeServer 下保持（P3-3）
 //   [11] apply 键级合并：缺键保留绝不 removeItem / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）
 //   [12] 服务端 rev 只存不比（客户端不做 rev 仲裁）
 //   [13] 首次迁移：后端空 + 本地有镜像 → boot 静默 flush 推上去（老用户无感）
@@ -482,6 +484,55 @@ const bodyData = p => JSON.parse(p.body).data;
     await B.Store.pull(); await drain(); // 无 BC 通道：B 靠显式 pull（真实等价 = 下次 boot 对账）
     assert.strictEqual(B.sb.localStorage.getItem('radio.favs'), '["A2"]', 'B 收敛到后端最新');
     assert.strictEqual(B.Store.mem['radio.favs'], '["A2"]', 'B 内存基线同步');
+  });
+
+  console.log('[10d] pull GET→apply 窗口（issue #144）：等待期间的本地写不被迟到响应回滚');
+  await ok('pull GET 挂起期间新增收藏 → 响应不回滚，debounce flush 固化新收藏并保留服务端其余键', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["旧表"]' }; be.rev = 1;
+    const t = await mkTab({ be, lsSeed: { 'radio.favs': '["旧表"]' } });
+    be.data = { 'radio.favs': '["旧表"]', 'radio.theme': 'dark', 'radio.vol': '5' }; be.rev = 3; // 服务端已有他端写入
+    be.deferGet = true;
+    const p = t.Store.pull(); await drain(); // pull 的 GET 挂起
+    assert.strictEqual(be._getWaiters.length, 1, '前置：pull GET 已发出并挂起');
+    t.Store.set('radio.favs', '["本页新增"]'); // GET 在飞期间用户新增收藏
+    be.releaseGet(0); await p; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["本页新增"]', '等待期间的本地写不得被迟到响应回滚');
+    assert.strictEqual(t.Store.mem['radio.favs'], '["本页新增"]', '内存基线也不得回退');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.theme'), 'dark', '未在等待期间改动的服务端键照常汇入');
+    assert.strictEqual(t.sb.localStorage.getItem('radio.vol'), '5', '未在等待期间改动的服务端键照常汇入（vol）');
+    assert.strictEqual(be.data['radio.favs'], '["旧表"]', '前置：debounce 未到点，尚未 POST');
+    t.clock.tick(300); await drain(); // 到点 debounce flush
+    assert.strictEqual(be.posts().length, 1, '后续 debounce flush 已发出');
+    const pushed = bodyData(be.posts()[0]);
+    assert.strictEqual(pushed['radio.favs'], '["本页新增"]', '后续 flush 携带新收藏');
+    assert.strictEqual(pushed['radio.theme'], 'dark', '合并快照保留服务端其余键');
+    assert.strictEqual(pushed['radio.vol'], '5', '合并快照保留服务端其余键（vol）');
+    assert.strictEqual(be.data['radio.favs'], '["本页新增"]', '新收藏最终固化到服务端');
+  });
+  await ok('pull _mergeServer 的 baselineProg 边界：本地进度不被回滚，服务端/本地进度单独变化均不触发重载（P3-3）', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["a"]', 'radio.baselineProg': '10' }; be.rev = 1;
+    const t = await mkTab({ be });
+    const n0 = t.spy.n;
+    be.data = { 'radio.favs': '["a"]', 'radio.baselineProg': '20' }; be.rev = 2; // 服务端仅进度前进
+    be.deferGet = true;
+    const p = t.Store.pull(); await drain();
+    be.releaseGet(0); await p; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.baselineProg'), '20', '未在等待期间改动的服务端进度照常汇入');
+    assert.strictEqual(t.Store.mem['radio.baselineProg'], '20', '进度内存基线同步');
+    assert.strictEqual(t.spy.n, n0, '仅 baselineProg 变化不得触发 applyServerStore（P3-3 保持）');
+
+    be.data = { 'radio.favs': '["a"]', 'radio.baselineProg': '30' }; be.rev = 3; // 第二次 pull，等待期间本地写进度
+    const p2 = t.Store.pull(); await drain();
+    assert.strictEqual(be._getWaiters.filter(Boolean).length, 1, '前置：第二次 pull GET 已发出并挂起');
+    t.Store.set('radio.baselineProg', '25');
+    be.releaseGet(1); await p2; await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.baselineProg'), '25', '等待期间的本地进度不得被迟到响应回滚');
+    assert.strictEqual(t.Store.mem['radio.baselineProg'], '25', '本地进度内存基线保持');
+    assert.strictEqual(be.data['radio.baselineProg'], '30', '前置：debounce 未到点，服务端进度暂未改动');
+    t.clock.tick(300); await drain();
+    assert.strictEqual(bodyData(be.posts()[0])['radio.baselineProg'], '25', '本地进度随后续 debounce flush 上行');
+    assert.strictEqual(be.data['radio.baselineProg'], '25', '本地进度最终固化到服务端');
+    assert.strictEqual(t.spy.n, n0, '进度单独变化全程不触发重载');
   });
 
   console.log('[11] apply 键级合并：缺键保留 / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）');

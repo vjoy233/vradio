@@ -113,7 +113,7 @@ const Store = {
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
     clearTimeout(this.pend); // 他页重拉后本页 pending flush 的是新内存，不压他页改动）
     if (this.mode !== 'server') return;
-    // 空覆盖门（issue #42 A）：空库态开局的页（从未见过非空服务端数据——跨实例无 BC 通道，unload/visibility 触发的
+    // 空覆盖门（issue #42 A）：空库态开局的页（从未见过承载用户数据键的服务端数据——跨实例无 BC 通道，unload/visibility 触发的
     // flush 是它唯一的推送点）以全空快照 POST 会整库覆盖他端写入。这不是 last-write-wins（LWW 建立在双方都有数据上）
     // 而是 wipe；合法删除语义靠值表达（收藏清空 = favs '[]'、重置 = cfg '{}'），全空快照不承载任何合法状态
     // （App 侧无任何「删 radio.* 键」路径）。快照仅含提示态键 HINT_KEYS 的与此同罪：服务端 409 门只拦字面全空。
@@ -126,8 +126,8 @@ const Store = {
         return;
       }
       // 仅提示态键（无论写者是后台自动任务还是用户点「稍后」/面板关闭——「写过提示键」不是「见过服务端数据」的证据，
-      // PR#141 review P1）：不得直接 POST，改为先对账合并再推——服务端非空则 apply 合并后 POST 合并快照（安全 LWW），
-      // 空则直接 POST（无可覆盖）；GET 失败不盲推、不置 dirty（置 dirty 会走 boot「dirty 先重推后对账」分支，以陈旧
+      // PR#141 review P1）：不得直接 POST，改为先对账合并再推——服务端承载用户数据键则 apply 合并后 POST 合并快照（安全 LWW），
+      // 空或仅提示态则直接 POST（无可覆盖）；GET 失败不盲推、不置 dirty（置 dirty 会走 boot「dirty 先重推后对账」分支，以陈旧
       // 快照覆盖服务端），提示键留镜像、下次 boot/flush 自然重试。hint-only + dirty 态同样走此路径重推（PR#141 review P2）
       return this._serial(ka => this._reconcileHint(snap, ka), keepalive);
     }

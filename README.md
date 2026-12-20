@@ -1,5 +1,7 @@
 # VRadio 📻
 
+**简体中文** | [English](README.en.md)
+
 > 零依赖的本地网络电台播放器 —— 国内电台为主、海外电台为辅，无需翻墙，`npm start` 即听；另附安卓原生版（Kotlin + Compose + Media3）。
 
 在浏览器里收听 1600+ 电台：央广/国际台全系、全国省市地方台、音乐/文艺频率，**以及 150+ 个实测可直连的欧美主流音乐台**（Radio Paradise / Classic FM / Heart / Skyrock / SomaFM…）和 CNN / NPR / BBC 等国际新闻台。Web 端核心约 6500 行（前端七模块 + Node 服务端/同步引擎），无 npm 依赖、无构建步骤，不收集任何数据，纯本地运行；安卓版与 Web 版数据同源、格式互通（见 [android/README.md](android/README.md)）。
@@ -99,7 +101,7 @@ lint/typecheck 无配置；改动先跑 `npm test` 烟雾回归，行为验证 =
 
 ## 源的更新与维护
 
-电台源是本项目的重中之重，流地址天然会漂移/下线。VRadio 用「双上游 + 三层感知」应对：
+电台源是本项目的重中之重，流地址天然会漂移/下线。VRadio 用「双上游 + 四层感知」应对：
 
 **双上游**
 
@@ -201,7 +203,7 @@ vradio/
 ├── hls.min.js        # 本地化的 hls.js v1.5.20（Apache-2.0）
 ├── my-radio.txt      # 个人补充列表（gitignored，页面自动合并、永不被同步覆盖）
 ├── data/             # 前端持久层主源 store.json（/api/store 写入；运行生成，gitignored）
-├── package.json      # npm start / sync / test 五档（见上方开发与测试）
+├── package.json      # npm start / sync / test 等脚本（见上方开发与测试）
 └── LICENSE           # MIT
 ```
 

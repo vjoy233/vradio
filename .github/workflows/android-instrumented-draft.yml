@@ -10,6 +10,7 @@
 # instrumentation 报告 + logcat（tag VRadioSmoke 有 fixture 版本/设备 API/APK 版本）+ fixture 日志。
 # Linux 模拟器走 KVM 硬件加速：runner 默认无权读写 /dev/kvm，action 会静默降级 -accel off；
 # 新版 emulator 已拒绝软件模拟，必须先放开 KVM 权限（缺失则本步直接失败，不耗 10 分钟等超时）。
+# ⚠ android-emulator-runner 按行拆分 script，每行独立 sh -c：不能跨行反斜杠续行，退出码/logcat 必须放在同一行。
 name: android-instrumented-draft
 
 on:
@@ -61,13 +62,7 @@ jobs:
           arch: x86_64
           profile: pixel_2
           script: |
-            set +e
-            android/gradlew --project-dir android connectedDebugAndroidTest --stacktrace \
-              -Pandroid.testInstrumentationRunnerArguments.fixtureBaseUrl=$FIXTURE_BASE \
-              -Pandroid.testInstrumentationRunnerArguments.ciRequired=1
-            CODE=$?
-            adb logcat -d > "$GITHUB_WORKSPACE/instrumented-logcat.txt" || true   # 失败必查：VRadioSmoke tag 在案
-            exit $CODE
+            set +e; android/gradlew --project-dir android connectedDebugAndroidTest --stacktrace -Pandroid.testInstrumentationRunnerArguments.fixtureBaseUrl="$FIXTURE_BASE" -Pandroid.testInstrumentationRunnerArguments.ciRequired=1; CODE=$?; adb logcat -d > "$GITHUB_WORKSPACE/instrumented-logcat.txt" || true; exit $CODE
       - name: 收尾 fixture 进程
         if: always()
         run: |

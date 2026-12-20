@@ -8,9 +8,12 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.util.Log
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
 import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import io.github.vjoy233.vradio.MainActivity
 import io.github.vjoy233.vradio.Prefs
 import io.github.vjoy233.vradio.R
@@ -66,6 +69,9 @@ class RadioWidgetProvider : AppWidgetProvider() {
 /* ---------- 控制面：widget 点击 → 现有 PlaybackService/MediaSession（refresh 的 SessionCommand 同款接线） ---------- */
 
 object WidgetCommands {
+  private const val TAG = "VRadioWidget"
+  private const val CONNECT_TIMEOUT_S = 5L
+  private const val COMMAND_TIMEOUT_S = 3L
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   fun toggle(ctx: Context) = send(ctx, PlayerHolder.ACT_W_TOGGLE, 0)
@@ -73,19 +79,40 @@ object WidgetCommands {
 
   /** 不直接假设 PlayerHolder 已初始化：经 SessionToken 绑定 PlaybackService 送自定义 SessionCommand——
    *  进程死时绑定即唤醒（Application.onCreate 先跑 Store.init + PlayerHolder.ensure，回调到达时会话已就绪）；
-   *  命令在服务进程主线程执行（ExoPlayer 要求面）。等待链路整体 5s 兜底，失败静默（下次点击/打开 app 自愈）。 */
+   *  ⚠ Media3 的 MediaController 所有方法（含 release）必须在应用主线程调用：#147 曾在 IO 线程调
+   *  sendCustomCommand 被 IllegalStateException 拒掉，还被 runCatching 静默吞掉（点击全部无响应）。
+   *  连接与等结果留在 IO（超时不占主线程），发令与释放回主线程；失败一律 Log.w，不再静默。 */
   private fun send(ctx: Context, action: String, dir: Int) {
     val app = ctx.applicationContext
     scope.launch {
-      runCatching {
-        val fut = MediaController.Builder(app,
+      var fut: ListenableFuture<MediaController>? = null
+      var ctl: MediaController? = null
+      try {
+        val f = MediaController.Builder(app,
           SessionToken(app, ComponentName(app, PlaybackService::class.java))).buildAsync()
-        val ctl = fut.get(5, TimeUnit.SECONDS) ?: return@runCatching
-        try {
-          // args Bundle 承载切台方向（服务端 onCustomCommand 的 args 参数即此 Bundle）
-          ctl.sendCustomCommand(SessionCommand(action, Bundle.EMPTY),
-            Bundle().apply { putInt(PlayerHolder.EXTRA_W_DIR, dir) }).get(3, TimeUnit.SECONDS)
-        } finally { ctl.release() }
+        fut = f
+        val c = f.get(CONNECT_TIMEOUT_S, TimeUnit.SECONDS) ?: error("MediaController 连接返回 null")
+        ctl = c
+        // args Bundle 承载切台方向（服务端 onCustomCommand 的 args 参数即此 Bundle）；
+        // sendCustomCommand 只回 future、不阻塞，结果仍在 IO 线程等（回调完成在主线程，主线程 get 会死锁）
+        val result = withContext(Dispatchers.Main) {
+          c.sendCustomCommand(SessionCommand(action, Bundle.EMPTY),
+            Bundle().apply { putInt(PlayerHolder.EXTRA_W_DIR, dir) })
+        }
+        val r = result.get(COMMAND_TIMEOUT_S, TimeUnit.SECONDS)
+        if (r.resultCode != SessionResult.RESULT_SUCCESS) {
+          Log.w(TAG, "Widget 命令被拒 action=$action result=${r.resultCode}")
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Widget 控制失败 action=$action", t)
+      } finally {
+        withContext(Dispatchers.Main) {
+          val c = ctl
+          val f = fut
+          if (c != null) runCatching { c.release() }.onFailure { Log.w(TAG, "Widget 控制器释放失败", it) }
+          else if (f != null) runCatching { MediaController.releaseFuture(f) }   // 超时/连接失败也要撤掉在飞绑定
+            .onFailure { Log.w(TAG, "Widget 连接取消失败", it) }
+        }
       }
     }
   }

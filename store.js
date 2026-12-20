@@ -4,7 +4,8 @@
    localStorage 的 radio.storeDirty**——AIbot P1-2：内存标记跨会话即丢，会让失败期改动被「后端为准」回滚）
    时先重推镜像再对账；rev 由服务端唯一发号（POST 成功分配），客户端只存不比——仲裁实质是「后端为准 +
    dirty 重推」，并发退化为显式 last-write-wins（后同步者胜）。多标签经 BroadcastChannel 'store' 重拉
-   （与播放互斥 'on' 同通道；debounce 三规则：flush 时读当前内存/收消息作废 pending/beforeunload+visibilitychange flush）。
+   （与播放互斥 'on' 同通道；debounce 三规则：flush 时读当前内存/收消息作废 pending/beforeunload+visibilitychange flush；
+   issue #144 例外：pull GET 等待窗口内新写先快照、经 _mergeServer 键级合并，不被迟到响应回滚；他页已落库广播仍规则②）。
    review#37 双修：①apply 重载判定比对本页内存基线 mem（同源标签共享 localStorage，镜像一致 ≠ 内存一致，
    否则他页改动永远不进本页 App）；②flush 单飞串行 + 尾随重推（乱序响应下「旧快照迟到成功」不得清掉
    新改动的 dirty 资格；keepalive 卸载态例外直发）。
@@ -40,7 +41,7 @@ const Store = {
     this.mem = this.snapshot(); // 内存基线 = 本页开局镜像（App 首屏即从镜像渲染）
     try {
       this.bc = new BroadcastChannel('vradio');
-      this.bc.onmessage = e => { if (e.data === 'store') this.pull(); }; // 他页已推送：重拉后端（先作废本地 pending，规则②）
+      this.bc.onmessage = e => { if (e.data === 'store') this.pull(); }; // 他页已推送：重拉后端（规则②；GET 等待窗口内新写例外，见 pull）
     } catch (_) { this.bc = null; }
     // 规则③：关页/切后台前同步 flush——300ms debounce 窗口内的改动不随关页丢失（keepalive 请求可穿 unload；
     // 注意 keepalive body 有 64KB 规范上限，大 payload 可能失败——失败置 dirty，下次 boot 重推兜底，best-effort）
@@ -117,10 +118,11 @@ const Store = {
   },
 
   /* 对账合并（pull / _reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
-     重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚；
+     重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚
+     （pull 路径同样如此：本地有值即不汇入，即使本轮未改动；仅本地无值才收服务端值）；
      ② 自 snap（对账请求发出时的快照）之后被本地改过的键：用户在对账等待期间新增的收藏等不得被迟到响应覆盖，随后 POST
      固化成丢失（PR#141 review 二轮 P2）。snap = 当前快照时（boot 分支无等待窗口）② 自然为空。推上去的是「服务端键 +
-     本地新写」的合并快照 */
+     本地新写」的合并快照。注意：pull 只保护 GET 等待窗口；他页 POST 已取快照至广播到达之间的写仍按规则②回滚（#145 review P2 另案） */
   _mergeServer(data, snap) {
     const merged = Object.assign({}, data), now = this.snapshot();
     for (const k of this.KEYS) if (now[k] !== snap[k] || (now[k] != null && this.HINT_KEYS.includes(k))) delete merged[k];
@@ -194,12 +196,12 @@ const Store = {
     } catch (_) { this.dirty = true; }
   },
 
-  async pull() { // 多标签重拉（收到他页 'store' 广播）：先作废本地 pending（规则②）→ 脏页先重推自己的改动
+  async pull() { // 多标签重拉（收到他页 'store' 广播）：先作废本地 pending（规则②）→ 脏页先重推；GET 等待窗口内新写由 _mergeServer 保护（issue #144）
     clearTimeout(this.pend); // （AIbot P2-1：无条件应用后端会确定性丢掉本页未推送改动）
     if (this.mode !== 'server') return;
     if (this.dirty) return this.flush();
     try {
-      const snap = this.snapshot(); // issue #144：GET 前快照，等待窗口内的本地写不参与 apply（迟到响应不得回滚后由 debounce 固化旧值）
+      const snap = this.snapshot(); // issue #144：GET 前快照，等待窗口内的本地写不参与 apply（迟到响应不得回滚后由 debounce 固化旧值）；已知残余：他页 POST 快照到广播之间仍属规则②回滚窗口（#145 review P2 另案）
       const r = await fetch('/api/store').then(x => x.json());
       if (!r || typeof r.data !== 'object' || !r.data) return;
       this.rev = r.rev || this.rev;

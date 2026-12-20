@@ -270,7 +270,7 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.spy.n, 1, 'apply 变化应触发 applyServerStore');
   });
 
-  console.log('[6] 收到他页消息作废 pending（规则②）→ pull 重拉后端');
+  console.log('[6] 收到他页已落库消息作废 pending（规则②；pull GET 等待窗口例外见 [10d]）→ pull 重拉后端');
   await ok('本页 pending 被「他页 flush 广播」作废：旧值永不 POST，pull 应用后端、缺键保留本地', async () => {
     const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
     be.data = { 'radio.vol': '10' }; be.rev = 3;
@@ -279,7 +279,7 @@ const bodyData = p => JSON.parse(p.body).data;
     const a0 = A.spy.n;
     A.Store.set('radio.theme', 'dark'); // A 的 pending（尚未推送）
     B.Store.set('radio.vol', '99');
-    await B.Store.flush(); await drain(); // B 推送 → 广播 → A pull（先作废 A pending 再 GET）
+    await B.Store.flush(); await drain(); // B 推送 → 广播 → A pull（先作废 A pending 再 GET；已落库广播仍规则②，例外见 [10d]）
     assert.strictEqual(be.posts().length, 1, '仅 B 应有一次 POST');
     assert.strictEqual(be.data['radio.theme'], undefined, 'A 的 pending 旧值必须被作废，不得随后到 flush 泄漏上后端');
     assert.strictEqual(A.sb.localStorage.getItem('radio.vol'), '99', 'A pull 后应应用 B 推的后端值');
@@ -411,7 +411,7 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.be.posts().length, 1, '前台可见不得 flush');
   });
 
-  console.log('[10] 多标签 last-write-wins + 同值幂等不重渲');
+  console.log('[10] 多标签 last-write-wins（他页已落库广播作废旧写；pull GET 等待窗口例外见 [10d]）+ 同值幂等不重渲');
   await ok('两页先后 flush → 后推者胜；未推送改动被回读；先推页经广播 pull 收敛', async () => {
     const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
     be.data = { 'radio.vol': '5' }; be.rev = 1;
@@ -492,6 +492,7 @@ const bodyData = p => JSON.parse(p.body).data;
     const t = await mkTab({ be, lsSeed: { 'radio.favs': '["旧表"]' } });
     be.data = { 'radio.favs': '["旧表"]', 'radio.theme': 'dark', 'radio.vol': '5' }; be.rev = 3; // 服务端已有他端写入
     be.deferGet = true;
+    const n0 = t.spy.n;
     const p = t.Store.pull(); await drain(); // pull 的 GET 挂起
     assert.strictEqual(be._getWaiters.length, 1, '前置：pull GET 已发出并挂起');
     t.Store.set('radio.favs', '["本页新增"]'); // GET 在飞期间用户新增收藏
@@ -500,6 +501,7 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.Store.mem['radio.favs'], '["本页新增"]', '内存基线也不得回退');
     assert.strictEqual(t.sb.localStorage.getItem('radio.theme'), 'dark', '未在等待期间改动的服务端键照常汇入');
     assert.strictEqual(t.sb.localStorage.getItem('radio.vol'), '5', '未在等待期间改动的服务端键照常汇入（vol）');
+    assert.strictEqual(t.spy.n, n0 + 1, '服务端 theme/vol 汇入经 apply 回写链恰触发一次重载');
     assert.strictEqual(be.data['radio.favs'], '["旧表"]', '前置：debounce 未到点，尚未 POST');
     t.clock.tick(300); await drain(); // 到点 debounce flush
     assert.strictEqual(be.posts().length, 1, '后续 debounce flush 已发出');
@@ -533,6 +535,26 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(bodyData(be.posts()[0])['radio.baselineProg'], '25', '本地进度随后续 debounce flush 上行');
     assert.strictEqual(be.data['radio.baselineProg'], '25', '本地进度最终固化到服务端');
     assert.strictEqual(t.spy.n, n0, '进度单独变化全程不触发重载');
+  });
+  await ok('共享 LS + BC 下 pull 的提示键语义：本地有值即不汇入，待推提示不被回滚，服务端新值随后由写页广播收敛', async () => {
+    const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
+    const oldHint = JSON.stringify({ disabled: false, reminderDays: 14 });
+    const newHint = JSON.stringify({ disabled: true, reminderDays: 14 });
+    be.data = { 'radio.favs': '["a"]', 'radio.syncFreshness': oldHint }; be.rev = 1;
+    const shared = new FakeLS({ 'radio.favs': '["a"]', 'radio.syncFreshness': oldHint });
+    const A = await mkTab({ hub, clock, be, ls: shared });
+    const B = await mkTab({ hub, clock, be, ls: shared });
+    const a0 = A.spy.n, b0 = B.spy.n;
+    A.Store.set('radio.syncFreshness', newHint); // A 的待推提示写：共享镜像已是新值，A 的 debounce 未到点
+    await B.Store.pull(); await drain(); // 服务端仍是旧提示；pull 必须保留本地有值的提示键
+    assert.strictEqual(shared.getItem('radio.syncFreshness'), newHint, 'pull 不得用服务端旧提示回滚共享镜像中的待推写');
+    assert.strictEqual(be.data['radio.syncFreshness'], oldHint, '前置：服务端尚未收到 A 的提示写');
+    assert.strictEqual(B.spy.n, b0, '提示键不参与 apply：旧值不汇入、不触发重载');
+    clock.tick(300); await drain(); // A 的 debounce 上行新提示 → 广播 → B pull
+    assert.strictEqual(be.data['radio.syncFreshness'], newHint, 'A 的待推提示随后照常落库');
+    assert.strictEqual(shared.getItem('radio.syncFreshness'), newHint, '双方镜像收敛为新提示');
+    assert.strictEqual(A.spy.n, a0, 'A 自身不被广播重载');
+    assert.strictEqual(B.spy.n, b0, '提示键同值不触发 applyServerStore（B 全程不重载）');
   });
 
   console.log('[11] apply 键级合并：缺键保留 / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）');

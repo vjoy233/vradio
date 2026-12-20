@@ -41,6 +41,13 @@ class WidgetControlSmokeTest {
         PlayerHolder.onPlayLast = { toggled.set(true) }
         PlayerHolder.onStepFav = { d -> stepped.set(d) }
       }
+      // 基线含产品自连控制器（PlayerHolder.ensure 异步完成）：先等它就绪，否则单跑本类时可能
+      // 基线取在自连完成之前，末尾把产品自连误报成「Widget 控制器未释放」
+      assertTrue("PlayerHolder 自连 10s 内未完成，无法取稳定基线", await({
+        var connected = false
+        instr.runOnMainSync { connected = PlayerHolder.isSelfControllerConnected() }
+        connected
+      }, 10_000))
       val baseline = AtomicInteger(-1)
       instr.runOnMainSync { baseline.set(PlayerHolder.session.connectedControllers.size) }
 
@@ -57,6 +64,13 @@ class WidgetControlSmokeTest {
       instr.runOnMainSync { WidgetCommands.stepFav(ctx, -1) }
       assertTrue("Widget 上一收藏 8s 内未到达 PlayerHolder", await({ stepped.get() == -1 }, 8_000))
 
+      stepped.set(0)
+      ctx.sendBroadcast(Intent(ctx, RadioWidgetProvider::class.java)
+        .setAction(RadioWidgetProvider.ACTION_PREV))
+      assertTrue("Widget 上一收藏广播 8s 内未到达 PlayerHolder（方向应 -1）",
+        await({ stepped.get() == -1 }, 8_000))
+
+      stepped.set(0)
       ctx.sendBroadcast(Intent(ctx, RadioWidgetProvider::class.java)
         .setAction(RadioWidgetProvider.ACTION_NEXT))
       assertTrue("Widget 下一收藏广播 8s 内未到达 PlayerHolder", await({ stepped.get() == 1 }, 8_000))

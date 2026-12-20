@@ -4,7 +4,9 @@
    localStorage 的 radio.storeDirty**——AIbot P1-2：内存标记跨会话即丢，会让失败期改动被「后端为准」回滚）
    时先重推镜像再对账；rev 由服务端唯一发号（POST 成功分配），客户端只存不比——仲裁实质是「后端为准 +
    dirty 重推」，并发退化为显式 last-write-wins（后同步者胜）。多标签经 BroadcastChannel 'store' 重拉
-   （与播放互斥 'on' 同通道；debounce 三规则：flush 时读当前内存/收消息作废 pending/beforeunload+visibilitychange flush）。
+   （与播放互斥 'on' 同通道；debounce 三规则：flush 时读当前内存/收消息保留未确认新写并重排 debounce/beforeunload+visibilitychange flush；
+   issue #144/#145：pull 以「最近服务端对齐基线 base + GET 前快照 snap」三路合并，GET 等待窗口、他页 POST 快照到广播之间、
+   本页 POST 在飞时收到广播的本地新写都不被迟到响应回滚，合并后仍有未确认新写则重新排期上行）。
    review#37 双修：①apply 重载判定比对本页内存基线 mem（同源标签共享 localStorage，镜像一致 ≠ 内存一致，
    否则他页改动永远不进本页 App）；②flush 单飞串行 + 尾随重推（乱序响应下「旧快照迟到成功」不得清掉
    新改动的 dirty 资格；keepalive 卸载态例外直发）。
@@ -19,6 +21,8 @@ const Store = {
   rev: 0,         // lastServerRev（服务端发号；调试/可观测用，不参与仲裁比较）
   sawData: false, // 本页见过非空服务端数据（boot/apply 置位，内存标志跨会话不持久——reload 后重新对账重建）
   pend: 0, bc: null,
+  base: null,     // 本页最近与服务端对齐的键值基线（干净 boot apply / POST 成功时更新）：与当前镜像不一致 = 未确认上行的本地新写
+                  // （含共享 localStorage 里他页尚未推完的新写），旧 GET 响应不得用它覆盖（issue #145）
   mem: null,      // 本页内存基线（KEYS → 本页 App 已见值）：同源多标签共享 localStorage，他页写镜像后本页
                   // 镜像「看起来已一致」，但 App 内存还是旧态——apply 的重载判定必须比对实例基线而非共享镜像（review#37 P1-2）
   inflight: false, trailing: false, // flush 单飞串行 + 尾随重推（review#37 P1-4，见 flush 注释）
@@ -38,9 +42,10 @@ const Store = {
 
   init() { // App.boot 首行调用（Player.init 读记忆之前）
     this.mem = this.snapshot(); // 内存基线 = 本页开局镜像（App 首屏即从镜像渲染）
+    this.base = this.snapshot(); // 初始对齐基线；干净 boot apply 后重取，dirty/POST 成功时由 _postSnapshot 更新
     try {
       this.bc = new BroadcastChannel('vradio');
-      this.bc.onmessage = e => { if (e.data === 'store') this.pull(); }; // 他页已推送：重拉后端（先作废本地 pending，规则②）
+      this.bc.onmessage = e => { if (e.data === 'store') this.pull(); }; // 他页已推送：重拉后端（本地未确认新写保留并延后上行，见 pull）
     } catch (_) { this.bc = null; }
     // 规则③：关页/切后台前同步 flush——300ms debounce 窗口内的改动不随关页丢失（keepalive 请求可穿 unload；
     // 注意 keepalive body 有 64KB 规范上限，大 payload 可能失败——失败置 dirty，下次 boot 重推兜底，best-effort）
@@ -74,7 +79,7 @@ const Store = {
       const data = r.data;
       if (!this.carries(data)) { // 服务端不承载用户数据键（空库 或 仅提示态键）：不置 sawData（见 carries 注释）
         if (Object.keys(this.snapshot()).length) { await this.flush(); return; } // 本地有镜像 → 首次迁移/提示态推送（提示态走对账路径，本地新写胜）
-        this.apply(data); return; // 本地空：只收服务端提示键（关闭提醒等偏好跨端同步），不获推送资格
+        this.apply(data); this.base = this.snapshot(); return; // 本地空：只收服务端提示键（关闭提醒等偏好跨端同步），不获推送资格
       }
       this.sawData = true; // 本页已知服务端承载用户数据（issue #42 空覆盖门的放行证据，dirty 重推分支同样置位）
       if (this.dirty) { // 后端失败期镜像较新：重推 pending 而非回退（P1-2：dirty 持久化后跨会话可达）
@@ -84,7 +89,7 @@ const Store = {
         this._mergeServer(data, this.snapshot());
         return this.flush();
       }
-      this.apply(data);
+      this.apply(data); this.base = this.snapshot();
     } catch (_) { this.readFailed = true; } // 后端不可用：留 local 模式；只在后续实际写入时置 dirty，不能回推只读旧镜像
   },
 
@@ -116,15 +121,34 @@ const Store = {
     return changed;
   },
 
-  /* 对账合并（_reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
-     重载），但本地「待上行的新写」不参与 apply——① 提示态键：本地有值即为待推的提示时序/偏好，不被服务端旧值回滚；
-     ② 自 snap（对账请求发出时的快照）之后被本地改过的键：用户在对账等待期间新增的收藏等不得被迟到响应覆盖，随后 POST
-     固化成丢失（PR#141 review 二轮 P2）。snap = 当前快照时（boot 分支无等待窗口）② 自然为空。推上去的是「服务端键 +
-     本地新写」的合并快照 */
+  /* 对账合并（pull / _reconcileHint / boot 的 dirty 分支共用）：服务端用户数据键以后端为准汇入镜像（apply → sawData 置位、App 内存
+     重载），但本地「未确认上行的新写」不参与 apply——以 base（本页最近服务端对齐基线；无则取 snap）做三路判据：
+     ① 提示态键：本地有值即保留待推（沿用本机提示时序/偏好本地胜出的既有口径）；
+     ② 当前值 != base = 未确认新写（GET 等待期间新写、广播到达前他页已写共享镜像而本页尚未收到广播、本页 POST 在飞时
+       收到广播；共享 LS 下本页也能看到他页待推写）。被排除键不参与 apply，但 base 以服务端当前值为准：同值即收敛，
+       否则本地仍 != base，由 pull 合并后重排 debounce 上行（GET 期间改回与旧 base 相同也一样）。GET 前 snap 覆盖
+       「请求发出后本地值发生变化」的窗口，base 覆盖请求发出前已存在的共享镜像新写。
+     修改前只护 GET 等待窗口，base 让「他页 POST 快照→广播到达」的共享镜像新写也不再被旧响应覆盖（#145 review P2）。
+     双改冲突由仍待上行的本地写胜出（随后 flush = 显式 LWW），合并快照 = 服务端其余键 + 本地未确认新写。 */
   _mergeServer(data, snap) {
     const merged = Object.assign({}, data), now = this.snapshot();
-    for (const k of this.KEYS) if (now[k] !== snap[k] || (now[k] != null && this.HINT_KEYS.includes(k))) delete merged[k];
+    const base = this.base || snap, next = {};
+    for (const k of this.KEYS) {
+      const mine = now[k], theirs = data[k], known = base[k];
+      const localNew = mine !== known, hint = mine != null && this.HINT_KEYS.includes(k);
+      if (mine !== snap[k] || hint || (localNew && theirs !== mine)) { // 本地新写不参与 apply
+        delete merged[k];
+        next[k] = theirs; // 服务端当前值入基线：同值即收敛；否则本地仍 != base，后续补推（含改回旧 base 值）
+      } else next[k] = theirs != null ? theirs : known; // 本地无未确认写：后端值入基线；缺键保留本地
+    }
     this.apply(merged);
+    this.base = next;
+  },
+
+  _localPending() { // 当前镜像相对 base 是否仍有未确认上行的新写（共享 LS 下也包含他页待推写）
+    if (!this.base) return false;
+    const now = this.snapshot();
+    return this.KEYS.some(k => now[k] !== this.base[k]);
   },
 
   async flush(keepalive) { // 推镜像全量。序列化时点在 flush 执行时读当前内存（规则①：非 debounce 触发时的旧快照，
@@ -153,8 +177,8 @@ const Store = {
 
   async _serial(fn, keepalive) { // flush 的单飞壳：keepalive 直发 / 普通走 inflight 串行 + 尾随重推
     // keepalive（unload/切后台）直发，不进单飞状态机：页将亡，排队等价确定丢写；并行旧 POST 至多造成
-    // 一次显式 last-write-wins 退化，优于静默丢改动。组合边界（review#37 增量/#43 P2）：旧普通 POST、
-    // keepalive 快照、尾随重推三者完成顺序不定 = 最后完成者胜——显式 LWW 退化，测试冻结见 [15] 乱序矩阵
+    // 一次暂时覆盖（优于静默丢改动）。组合边界（review#37 增量/#43 P2 / #145 二轮）：旧普通 POST、
+    // keepalive 快照、尾随重推完成顺序不定；旧成功只把 base 设为旧快照，当前值仍 != base → debounce 补推最新值（[16] 乱序矩阵）
     if (keepalive) return fn(true);
     // 单飞串行 + 尾随重推（review#37 P1-4）：flush 无并发护栏时，乱序响应会让「旧快照的迟到成功」清掉新
     // 改动的 dirty 资格——flush A（旧快照）在飞 → 本地再改 → flush B 失败置 dirty → A 迟到成功把 dirty 清掉，
@@ -182,27 +206,37 @@ const Store = {
   },
 
   async _postSnapshot(keepalive) { // 单次 POST（flush 的受护栏主体；快照在此刻现读——补发读最新内存）
-    const body = JSON.stringify({ data: this.snapshot() });
+    const sent = this.snapshot(), body = JSON.stringify({ data: sent });
     try {
       const r = await fetch('/api/store', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: !!keepalive }).then(x => x.json());
-      if (r && r.ok) { this.dirty = false; this.rev = r.rev; if (this.bc) this.bc.postMessage('store'); }
+      if (r && r.ok) {
+        this.dirty = false; this.rev = r.rev; this.base = sent; // 后端此刻 = sent；在飞期间的新写仍相对 base 未确认
+        if (this._localPending()) this.schedule(); // 响应在飞期间又有新写/共享镜像被改：保持待上行资格并重排 debounce
+        else { clearTimeout(this.pend); this.pend = 0; }
+        if (this.bc) this.bc.postMessage('store');
+      }
       else if (r && r.code === 'empty-overwrite') { // 服务端空覆盖防呆 409（issue #42 B）：服务端「当前库非空」
         this.dirty = false; // = 本页快照陈旧/本页是该页不该推的状态——不是失败期写，不清 dirty 会陷入
+        this.base = sent; // 409 = 被拒的空快照：基线退回 sent，在飞期间的新写仍算未确认（pull 后保留并重排上行）；否则 pull 会再次确认本地空写
         this.pull();        // 「boot dirty→flush→409→dirty」永久重试死锁（review#37 增量 P2：race/旧客户端
       }                     // 仍可能收到 409）；改走 pull 对账收敛（服务端为准），rev 由 GET 响应随行
       else this.dirty = true; // 写失败（含超限被拒）：置 dirty 保镜像，下次 boot/pull 先重推（AIbot P2-3：超限拒绝必须让客户端知道，静默丢键会把镜像也一起抹掉）
     } catch (_) { this.dirty = true; }
   },
 
-  async pull() { // 多标签重拉（收到他页 'store' 广播）：先作废本地 pending（规则②）→ 脏页先重推自己的改动
-    clearTimeout(this.pend); // （AIbot P2-1：无条件应用后端会确定性丢掉本页未推送改动）
+  async pull() { // 多标签重拉（收到他页 'store' 广播）：脏页先重推；不确认上行的本地新写经 base 三路合并保留并重排 debounce（issue #145）
     if (this.mode !== 'server') return;
+    clearTimeout(this.pend);
     if (this.dirty) return this.flush();
     try {
+      const snap = this.snapshot(); // GET 前快照：等待窗口内新写不参与 apply；base 另行覆盖广播到达前已存在的未确认新写
       const r = await fetch('/api/store').then(x => x.json());
-      if (!r || typeof r.data !== 'object' || !r.data) return;
-      this.rev = r.rev || this.rev;
-      this.apply(r.data);
+      if (r && typeof r.data === 'object' && r.data) {
+        this.rev = r.rev || this.rev;
+        this._mergeServer(r.data, snap);
+      }
     } catch (_) {}
+    if (this._localPending()) this.schedule(); // GET 成功/失败都别丢未确认新写：由「作废」改「延后上行」（规则②）
+    else { clearTimeout(this.pend); this.pend = 0; }
   },
 };

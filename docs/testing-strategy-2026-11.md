@@ -145,7 +145,7 @@
 | 模块 | 必测不变量 |
 |---|---|
 | `player.js` | `prefer > srcmem > srcOrder`；直流/HLS/proxy 变体顺序；token 使旧异步回调失效；error/stalled/waiting/ended 自愈；重连一次后顺延；成功源记忆 FIFO 300；手动 forget 恢复启发式；每台音量/静音恢复；多标签让位；耗尽后状态清理；曲讯不串台 |
-| `store.js` | 白名单快照；set/remove 立即镜像、300ms 合批；POST 成功才清 dirty/rev；失败保 dirty 和镜像；启动先重推 pending 再对账；收到他页消息作废 pending；flush 读当前内存；file:///后端失败降级；beforeunload/visibility flush |
+| `store.js` | 白名单快照；set/remove 立即镜像、300ms 合批；POST 成功才清 dirty/rev；失败保 dirty 和镜像；启动先重推 pending 再对账；收到他页消息保留未确认新写并重排 debounce（issue #145；不再作废 pending）；flush 读当前内存；file:///后端失败降级；beforeunload/visibility flush |
 | `logos.js` | STARTER > logos.txt > runtime；同步 `get/visual` 不发请求；收藏/当前台才触发解析；永久命中、负缓存 7 天、坏图回退；分类 tone token 安全；同一 station 不重复请求 |
 | `sync.js` | 手动任务优先于静默任务；busy 互斥；boot 4 秒静默范围和 200 上限；同步 diff 的国内新增名单；首启 baseline 确认门槛、中断续跑、完成清理；后台只 toast，手动才写 status |
 | `app.js` | 身份 URL 不变、名字/分类只是显示；主库→STARTER→my-radio→cfg 装配；srcs/隐藏/分类级联；收藏/最近按 URL 回绑；dead 两档 TTL/升级/复活；搜索 AND、范围/分类计数；单一 render 不重复副作用 |

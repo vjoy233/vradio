@@ -9,15 +9,16 @@
 //   [3] 300ms 合批：连续写单次 POST、tick(299) 不发/tick(1) 发、新 set 重置窗口
 //   [4] POST 成功才清 dirty/rev + 广播；失败（r.ok 假/网络断）保 dirty 保镜像
 //   [5] 启动先重推 pending 再对账（AIbot P1-2：dirty 跨会话可达，镜像较新不被回滚）
-//   [6] 收到他页消息作废 pending（规则②）→ pull 重拉后端
+//   [6] 收到他页消息保留未确认新写并重排上行（规则②由作废改延后）→ pull 重拉后端
 //   [7] flush 读当前内存（规则①）
 //   [8] file:// / 后端不可用 / 响应缺 data / bc 创建失败降级
 //   [9] beforeunload/visibilitychange flush（规则③，keepalive 透传）
-//   [10] 跨页 last-write-wins（后推者胜）+ 同值幂等不重渲（P3-3 面）
+//   [10] 跨页 last-write-wins（未确认新写保留并延后上行；后推者胜）+ 同值幂等不重渲（P3-3 面）
 //   [10b] 同浏览器双标签共享 FakeLS：他页直写共享镜像后本页内存基线重载（review#37 P1-2 生产修复面）
 //   [10c] 跨浏览器（独立 LS/无 BC）：显式 pull 对账收敛 LWW
 //   [10d] pull GET→apply 窗口（issue #144）：等待期间本地写不被迟到响应回滚、debounce flush 携带新写并保留服务端其余键；
 //         baselineProg 仅进度变化不触发重载的既有分支在 _mergeServer 下保持（P3-3）
+//   [10e] 共享 LS 双标签（issue #145）：他页 POST 在飞时本页新写；广播后旧快照响应不得回滚，新写留待上行
 //   [11] apply 键级合并：缺键保留绝不 removeItem / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）
 //   [12] 服务端 rev 只存不比（客户端不做 rev 仲裁）
 //   [13] 首次迁移：后端空 + 本地有镜像 → boot 静默 flush 推上去（老用户无感）
@@ -28,7 +29,7 @@
 //        三个放行面（sawData 见过用户数据/合法删除空值表达/提示态键+用户数据键）+ 门后自愈
 //   [15] flush 单飞串行 + 尾随重推：在飞不并发/补发读最新内存/旧快照终态不清新 dirty/keepalive 旁路
 //        （review#37 P1-4 生产修复面；defer 后端手动 release 模拟乱序）
-//   [16] 服务端 409 empty-overwrite 兼容（清 dirty + pull 收敛，防重试死锁——review#37 增量/review#43）+
+//   [16] 服务端 409 empty-overwrite 兼容（清 dirty + pull 收敛，防重试死锁——review#37 增量/review#43；409 在飞期间新写保留并补推，issue #145）+
 //        keepalive 与在飞 POST 乱序完成 = 最后完成者胜（显式 LWW 退化边界冻结，#37 增量 P1）
 // 未覆盖项与原因：
 //   - 真实 fetch keepalive 64KB 规范上限：浏览器网络栈约束，Store 只透传标志位（[9] 断言标志），上限行为不在本层；
@@ -270,8 +271,8 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.spy.n, 1, 'apply 变化应触发 applyServerStore');
   });
 
-  console.log('[6] 收到他页已落库消息作废 pending（规则②；pull GET 等待窗口例外见 [10d]）→ pull 重拉后端');
-  await ok('本页 pending 被「他页 flush 广播」作废：旧值永不 POST，pull 应用后端、缺键保留本地', async () => {
+  console.log('[6] 收到他页已落库广播保留未确认新写并重排上行（规则②由作废改延后）→ pull 重拉后端');
+  await ok('本页 pending 遇到他页 flush 广播不丢：先重拉后端，debounce 到点带新写上行', async () => {
     const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
     be.data = { 'radio.vol': '10' }; be.rev = 3;
     const A = await mkTab({ hub, clock, be });
@@ -279,14 +280,16 @@ const bodyData = p => JSON.parse(p.body).data;
     const a0 = A.spy.n;
     A.Store.set('radio.theme', 'dark'); // A 的 pending（尚未推送）
     B.Store.set('radio.vol', '99');
-    await B.Store.flush(); await drain(); // B 推送 → 广播 → A pull（先作废 A pending 再 GET；已落库广播仍规则②，例外见 [10d]）
+    await B.Store.flush(); await drain(); // B 推送 → 广播 → A pull（A 未确认新写保留，merge 后重排 debounce）
     assert.strictEqual(be.posts().length, 1, '仅 B 应有一次 POST');
-    assert.strictEqual(be.data['radio.theme'], undefined, 'A 的 pending 旧值必须被作废，不得随后到 flush 泄漏上后端');
+    assert.strictEqual(be.data['radio.theme'], undefined, 'A 的 pending 新值尚未上行（B 的快照不含）');
     assert.strictEqual(A.sb.localStorage.getItem('radio.vol'), '99', 'A pull 后应应用 B 推的后端值');
     assert.strictEqual(A.sb.localStorage.getItem('radio.theme'), 'dark', 'pull 缺键保留本地（theme 不被后端删除）');
     assert.strictEqual(A.spy.n, a0 + 1, 'A 的 pull 应用 vol 变化应恰触发一次 applyServerStore');
     clock.tick(300); await drain();
-    assert.strictEqual(be.posts().length, 1, '被作废的 A 定时器到点不得再 POST（store.js:89 clearTimeout）');
+    assert.strictEqual(be.posts().length, 2, 'A 的 debounce 到点补推合并快照');
+    assert.strictEqual(be.data['radio.theme'], 'dark', 'A 未确认新写最终上行（规则②改为延后，不再作废）');
+    assert.strictEqual(be.data['radio.vol'], '99', 'A 补推保留 B 已落库的其余键');
   });
 
   console.log('[7] flush 读当前内存（规则①）：序列化时点在 flush 执行时');
@@ -411,8 +414,8 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.be.posts().length, 1, '前台可见不得 flush');
   });
 
-  console.log('[10] 多标签 last-write-wins（他页已落库广播作废旧写；pull GET 等待窗口例外见 [10d]）+ 同值幂等不重渲');
-  await ok('两页先后 flush → 后推者胜；未推送改动被回读；先推页经广播 pull 收敛', async () => {
+  console.log('[10] 多标签 last-write-wins（未确认新写保留并延后上行；后推者胜）+ 同值幂等不重渲');
+  await ok('两页先后写 → 广播后 B 未确认新写不丢、debounce 后推覆盖 A；A 经 pull 收敛', async () => {
     const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
     be.data = { 'radio.vol': '5' }; be.rev = 1;
     const A = await mkTab({ hub, clock, be });
@@ -420,12 +423,12 @@ const bodyData = p => JSON.parse(p.body).data;
     const a0 = A.spy.n, b0 = B.spy.n;
     A.Store.set('radio.vol', '10');
     B.Store.set('radio.vol', '20');
-    await A.Store.flush(); await drain(); // A 先推 '10' → 广播 → B pull：作废 B pending、回读 '10'
+    await A.Store.flush(); await drain(); // A 先推 '10' → 广播 → B pull：B 未确认新写保留并重排 debounce
     assert.strictEqual(be.data['radio.vol'], '10', 'A 先推落库');
-    assert.strictEqual(B.sb.localStorage.getItem('radio.vol'), '10', 'B 未推送改动被后端为准回读（LWW 退化语义，AIbot P2-1）');
-    assert.strictEqual(B.spy.n, b0 + 1, 'B 回读变化触发一次 applyServerStore');
-    B.Store.set('radio.vol', '20'); // B 重新落内存后推
-    await B.Store.flush(); await drain();
+    assert.strictEqual(B.sb.localStorage.getItem('radio.vol'), '20', 'B 未确认新写不得被 A 的旧响应回滚');
+    assert.strictEqual(B.Store.mem['radio.vol'], '20', 'B 内存基线保持 20');
+    assert.strictEqual(B.spy.n, b0, 'B 无服务端新值可 apply：未触发重载');
+    clock.tick(300); await drain(); // B 重排的 debounce 到点 → 后推 '20' → 广播 → A pull
     assert.strictEqual(be.data['radio.vol'], '20', '后推者胜（显式 last-write-wins）');
     assert.strictEqual(A.sb.localStorage.getItem('radio.vol'), '20', '先推页经广播 pull 收敛到后推值');
     assert.strictEqual(A.spy.n, a0 + 1, 'A 恰好一次 applyServerStore');
@@ -555,6 +558,61 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(shared.getItem('radio.syncFreshness'), newHint, '双方镜像收敛为新提示');
     assert.strictEqual(A.spy.n, a0, 'A 自身不被广播重载');
     assert.strictEqual(B.spy.n, b0, '提示键同值不触发 applyServerStore（B 全程不重载）');
+  });
+
+  console.log('[10e] 共享 LS 双标签（issue #145）：他页 POST 在飞时本页新写；广播后旧快照响应不得回滚，新写留待上行');
+  await ok('B POST 旧快照在飞 → A 写新表 → B 成功广播 → A pull 保留新表并最终上行', async () => {
+    const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
+    be.data = { 'radio.favs': '["旧表"]' }; be.rev = 1;
+    const shared = new FakeLS({ 'radio.favs': '["旧表"]' });
+    const A = await mkTab({ hub, clock, be, ls: shared });
+    const B = await mkTab({ hub, clock, be, ls: shared });
+    const a0 = A.spy.n, b0 = B.spy.n;
+    be.defer = true;
+    const f = B.Store.flush(); await drain(); // B 的 POST 快照含旧表，响应挂起
+    assert.strictEqual(be.posts().length, 1, 'B 旧快照 POST 已发出并在飞');
+    assert.strictEqual(bodyData(be.posts()[0])['radio.favs'], '["旧表"]', '前置：B 携带的是 A 新写前快照');
+    A.Store.set('radio.favs', '["新表"]'); // 共享镜像变新，尚未广播/落库
+    assert.strictEqual(shared.getItem('radio.favs'), '["新表"]', 'A 新写进共享镜像');
+    be.release(0, 'ok'); await f; await drain(); // B 落定旧快照 → 广播 → A pull（GET 读回旧表）
+    assert.strictEqual(shared.getItem('radio.favs'), '["新表"]', 'POST 响应/广播 pull 后共享镜像不得回滚为新表→旧表');
+    assert.strictEqual(A.Store.mem['radio.favs'], '["新表"]', 'A 内存基线保持新表');
+    assert.strictEqual(A.spy.n, a0, 'A 未 apply 旧表，不触发重载');
+    assert.strictEqual(B.spy.n, b0, 'B 未 apply 旧表，不触发重载');
+    be.defer = false;
+    clock.tick(300); await drain(); // A/B 至少一方重排的 debounce 上行新表
+    assert.strictEqual(be.data['radio.favs'], '["新表"]', '新表最终落库（新写不是只保在镜像里）');
+    assert.ok(be.posts().length >= 3, '旧快照之后确有新写 POST');
+    assert.strictEqual(bodyData(be.posts()[be.posts().length - 1])['radio.favs'], '["新表"]', '最后一次上行携带新表');
+    assert.strictEqual(B.Store.mem['radio.favs'], '["新表"]', 'B 经后续广播 pull 收敛新表');
+  });
+  await ok('本页旧 POST 成功时共享镜像已有新写 → 仍保持待推资格，debounce 补推最新快照', async () => {
+    const hub = bcHub(), clock = new FakeClock(0), be = mkBackend();
+    be.data = { 'radio.favs': '["旧表"]' }; be.rev = 1;
+    const shared = new FakeLS({ 'radio.favs': '["旧表"]' });
+    const A = await mkTab({ hub, clock, be, ls: shared });
+    const B = await mkTab({ hub, clock, be, ls: shared });
+    be.defer = true;
+    A.Store.set('radio.favs', '["A 写"]');
+    const f = A.Store.flush(); await drain(); // POST#0 携带 A 写，响应挂起
+    B.Store.set('radio.favs', '["B 后写"]'); // B 改共享镜像 + B 自己的 debounce
+    be.release(0, 'ok'); await f; await drain(); // A 旧快照成功：服务端 A 写、共享镜像 B 后写
+    assert.strictEqual(be.data['radio.favs'], '["A 写"]', '前置：A 旧快照先完成');
+    assert.strictEqual(shared.getItem('radio.favs'), '["B 后写"]', 'B 后写仍留在共享镜像');
+    be.defer = false;
+    clock.tick(300); await drain();
+    assert.strictEqual(be.data['radio.favs'], '["B 后写"]', 'A 成功终态不得把 B 后写当作已收敛而丢掉');
+  });
+  await ok('本地未确认新写与服务端已同值 → pull 收敛基线，不重复补推', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["旧表"]' }; be.rev = 1;
+    const t = await mkTab({ be });
+    t.Store.set('radio.favs', '["新表"]');
+    be.data = { 'radio.favs': '["新表"]' }; be.rev = 2; // 他端先落库了同值
+    await t.Store.pull(); await drain();
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["新表"]', '同值收敛保留新表');
+    assert.strictEqual(be.posts().length, 0, '已同值无需补推');
+    t.clock.tick(300); await drain();
+    assert.strictEqual(be.posts().length, 0, 'debounce 已消化，不重复 POST');
   });
 
   console.log('[11] apply 键级合并：缺键保留 / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）');
@@ -918,6 +976,19 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(t.be.calls.filter(c => c.m === 'GET').length, gets0 + 1, '409 后必须改走 pull 对账（服务端为准收敛）');
     assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["sv"]', 'pull 把服务端数据拉回镜像（收敛完成）');
     assert.strictEqual(t.Store.rev, 2, 'rev 由 GET 响应随行');
+  });
+  await ok('409 响应在飞期间本地新写 → pull 保留新写并重排上行，不被空快照基线误判为已收敛', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["sv"]' }; be.rev = 2; be.defer = true;
+    const t = await mkTab({ be });
+    t.Store.KEYS.forEach(k => t.sb.localStorage.removeItem(k));
+    const f = t.Store.flush(); await drain(); // 空快照 POST 已发出、409 未回
+    t.Store.set('radio.favs', '["新写"]'); // 等待 409 期间的新写
+    be.release(0, 'empty409'); await f; await drain(); // pull 读回服务端旧值
+    assert.strictEqual(t.sb.localStorage.getItem('radio.favs'), '["新写"]', '409 的 pull 不得回滚等待期间的新写');
+    assert.strictEqual(be.data['radio.favs'], '["sv"]', '前置：服务端仍是旧值');
+    be.defer = false;
+    t.clock.tick(300); await drain();
+    assert.strictEqual(be.data['radio.favs'], '["新写"]', '重排的 debounce 把新写补推落库');
   });
   await ok('keepalive 与在飞 POST 乱序完成：最后完成者胜（显式 LWW 退化边界，#37 增量 P1 冻结）', async () => {
     const be = mkBackend(); be.defer = true;

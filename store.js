@@ -125,8 +125,9 @@ const Store = {
      重载），但本地「未确认上行的新写」不参与 apply——以 base（本页最近服务端对齐基线；无则取 snap）做三路判据：
      ① 提示态键：本地有值即保留待推（沿用本机提示时序/偏好本地胜出的既有口径）；
      ② 当前值 != base = 未确认新写（GET 等待期间新写、广播到达前他页已写共享镜像而本页尚未收到广播、本页 POST 在飞时
-        收到广播；共享 LS 下本页也能看到他页待推写）。服务端值等于当前值 = 已收敛，可更新 base；否则保留本地值、
-        base 不前移，由 pull 合并后重排 debounce 上行。GET 前 snap 继续覆盖「请求发出后又被改回与 base 相同」的窄窗口。
+       收到广播；共享 LS 下本页也能看到他页待推写）。被排除键不参与 apply，但 base 以服务端当前值为准：同值即收敛，
+       否则本地仍 != base，由 pull 合并后重排 debounce 上行（GET 期间改回与旧 base 相同也一样）。GET 前 snap 覆盖
+       「请求发出后本地值发生变化」的窗口，base 覆盖请求发出前已存在的共享镜像新写。
      修改前只护 GET 等待窗口，base 让「他页 POST 快照→广播到达」的共享镜像新写也不再被旧响应覆盖（#145 review P2）。
      双改冲突由仍待上行的本地写胜出（随后 flush = 显式 LWW），合并快照 = 服务端其余键 + 本地未确认新写。 */
   _mergeServer(data, snap) {
@@ -137,7 +138,7 @@ const Store = {
       const localNew = mine !== known, hint = mine != null && this.HINT_KEYS.includes(k);
       if (mine !== snap[k] || hint || (localNew && theirs !== mine)) { // 本地新写不参与 apply
         delete merged[k];
-        next[k] = theirs === mine ? theirs : (hint ? theirs : known); // 同值即收敛；否则基线不前移（提示键本地胜出，next 记服务端值以保持待推行）
+        next[k] = theirs; // 服务端当前值入基线：同值即收敛；否则本地仍 != base，后续补推（含改回旧 base 值）
       } else next[k] = theirs != null ? theirs : known; // 本地无未确认写：后端值入基线；缺键保留本地
     }
     this.apply(merged);
@@ -176,8 +177,8 @@ const Store = {
 
   async _serial(fn, keepalive) { // flush 的单飞壳：keepalive 直发 / 普通走 inflight 串行 + 尾随重推
     // keepalive（unload/切后台）直发，不进单飞状态机：页将亡，排队等价确定丢写；并行旧 POST 至多造成
-    // 一次显式 last-write-wins 退化，优于静默丢改动。组合边界（review#37 增量/#43 P2）：旧普通 POST、
-    // keepalive 快照、尾随重推三者完成顺序不定 = 最后完成者胜——显式 LWW 退化，测试冻结见 [15] 乱序矩阵
+    // 一次暂时覆盖（优于静默丢改动）。组合边界（review#37 增量/#43 P2 / #145 二轮）：旧普通 POST、
+    // keepalive 快照、尾随重推完成顺序不定；旧成功只把 base 设为旧快照，当前值仍 != base → debounce 补推最新值（[16] 乱序矩阵）
     if (keepalive) return fn(true);
     // 单飞串行 + 尾随重推（review#37 P1-4）：flush 无并发护栏时，乱序响应会让「旧快照的迟到成功」清掉新
     // 改动的 dirty 资格——flush A（旧快照）在飞 → 本地再改 → flush B 失败置 dirty → A 迟到成功把 dirty 清掉，

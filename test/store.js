@@ -17,7 +17,7 @@
 //   [10b] 同浏览器双标签共享 FakeLS：他页直写共享镜像后本页内存基线重载（review#37 P1-2 生产修复面）
 //   [10c] 跨浏览器（独立 LS/无 BC）：显式 pull 对账收敛 LWW
 //   [10d] pull GET→apply 窗口（issue #144）：等待期间本地写不被迟到响应回滚、debounce flush 携带新写并保留服务端其余键；
-//         baselineProg 仅进度变化不触发重载的既有分支在 _mergeServer 下保持（P3-3）
+//         等待期间改回与 base 相同仍须补推（issue #145 二轮）；baselineProg 仅进度变化不触发重载的既有分支在 _mergeServer 下保持（P3-3）
 //   [10e] 共享 LS 双标签（issue #145）：他页 POST 在飞时本页新写；广播后旧快照响应不得回滚，新写留待上行
 //   [11] apply 键级合并：缺键保留绝不 removeItem / 覆盖 / 仅 baselineProg 变化不触发（AIbot P3-3）
 //   [12] 服务端 rev 只存不比（客户端不做 rev 仲裁）
@@ -30,7 +30,7 @@
 //   [15] flush 单飞串行 + 尾随重推：在飞不并发/补发读最新内存/旧快照终态不清新 dirty/keepalive 旁路
 //        （review#37 P1-4 生产修复面；defer 后端手动 release 模拟乱序）
 //   [16] 服务端 409 empty-overwrite 兼容（清 dirty + pull 收敛，防重试死锁——review#37 增量/review#43；409 在飞期间新写保留并补推，issue #145）+
-//        keepalive 与在飞 POST 乱序完成 = 最后完成者胜（显式 LWW 退化边界冻结，#37 增量 P1）
+//        keepalive 与在飞 POST 乱序完成：旧快照可暂时覆盖服务端，随后按 base 差异补推当前值（#37 增量 P1 / #145 二轮）
 // 未覆盖项与原因：
 //   - 真实 fetch keepalive 64KB 规范上限：浏览器网络栈约束，Store 只透传标志位（[9] 断言标志），上限行为不在本层；
 //   - 真实 BroadcastChannel 跨进程/跨 origin/异步投递语义：FakeBC 为同 hub 同步互投（装置边界——异步投递/
@@ -559,6 +559,24 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(A.spy.n, a0, 'A 自身不被广播重载');
     assert.strictEqual(B.spy.n, b0, '提示键同值不触发 applyServerStore（B 全程不重载）');
   });
+  await ok('他页已写共享镜像/服务端而广播未到，pull 等待期间改回与 base 相同 → 仍补推，不丢写', async () => {
+    const be = mkBackend(); be.data = { 'radio.favs': '["v1"]' }; be.rev = 1;
+    const shared = new FakeLS({ 'radio.favs': '["v1"]' });
+    const t = await mkTab({ be, ls: shared }); // 干净 boot：base = 共享镜像 = v1
+    be.data = { 'radio.favs': '["v2"]' }; be.rev = 2; // 他页已落库
+    shared.setItem('radio.favs', '["v2"]'); // 他页已写共享镜像，广播尚未到达本页（本页 base 仍 v1）
+    be.deferGet = true;
+    const p = t.Store.pull(); await drain();
+    assert.strictEqual(be._getWaiters.filter(Boolean).length, 1, '前置：pull GET 已发出并挂起');
+    t.Store.set('radio.favs', '["v1"]'); // 等待期间用户改回与 base 相同的值
+    be.releaseGet(0); await p; await drain();
+    assert.strictEqual(shared.getItem('radio.favs'), '["v1"]', '本地回写不被迟到响应覆盖');
+    assert.strictEqual(be.data['radio.favs'], '["v2"]', '前置：服务端仍是中间值，镜像与服务端分叉');
+    t.clock.tick(300); await drain();
+    assert.strictEqual(be.posts().length, 1, '必须重排 debounce 补推一次（不能因 base 相同而误判已收敛）');
+    assert.strictEqual(bodyData(be.posts()[0])['radio.favs'], '["v1"]', '补推携带用户改回后的值');
+    assert.strictEqual(be.data['radio.favs'], '["v1"]', '镜像与服务端重新收敛到用户意图');
+  });
 
   console.log('[10e] 共享 LS 双标签（issue #145）：他页 POST 在飞时本页新写；广播后旧快照响应不得回滚，新写留待上行');
   await ok('B POST 旧快照在飞 → A 写新表 → B 成功广播 → A pull 保留新表并最终上行', async () => {
@@ -990,7 +1008,7 @@ const bodyData = p => JSON.parse(p.body).data;
     t.clock.tick(300); await drain();
     assert.strictEqual(be.data['radio.favs'], '["新写"]', '重排的 debounce 把新写补推落库');
   });
-  await ok('keepalive 与在飞 POST 乱序完成：最后完成者胜（显式 LWW 退化边界，#37 增量 P1 冻结）', async () => {
+  await ok('keepalive 与在飞 POST 乱序完成：旧快照暂时覆盖后，debounce 补推当前值恢复最新意图', async () => {
     const be = mkBackend(); be.defer = true;
     const t = await mkTab({ be });
     t.Store.set('radio.vol', '1');
@@ -1001,9 +1019,13 @@ const bodyData = p => JSON.parse(p.body).data;
     assert.strictEqual(be.posts().length, 2, 'keepalive 旁路直发（不排队，页将亡）');
     be.release(1, 'ok'); await drain(); // 新快照先完成（vol=2 落库）
     assert.strictEqual(be.data['radio.vol'], '2');
-    be.release(0, 'ok'); await f1; await drain(); // 旧快照后完成（vol=1 覆盖）——最后完成者胜
-    assert.strictEqual(be.data['radio.vol'], '1', 'keepalive 并发完成顺序不定 = 最后完成者胜（设计接受的显式 LWW 退化，store.js flush 注释）');
+    be.release(0, 'ok'); await f1; await drain(); // 旧快照后完成（暂时覆盖为 vol=1）
+    assert.strictEqual(be.data['radio.vol'], '1', '旧快照最后完成会暂时覆盖服务端');
     assert.strictEqual(t.sb.localStorage.getItem('radio.storeDirty'), null, '两次成功终态：dirty 收敛（不悬挂重试资格）');
+    be.defer = false;
+    t.clock.tick(300); await drain(); // 旧快照成功只确认旧值，当前 vol=2 相对 base 仍待推
+    assert.strictEqual(be.posts().length, 3, '补推当前内存快照一次');
+    assert.strictEqual(be.data['radio.vol'], '2', '最终收敛到最新内存值，不是「最后完成者胜」');
   });
 
   console.log(`\n${pass} 通过，${fail} 失败`);

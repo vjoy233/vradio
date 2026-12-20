@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.vjoy233.vradio.model.PState
@@ -12,6 +13,7 @@ import io.github.vjoy233.vradio.model.Station
 import io.github.vjoy233.vradio.player.PlayerHolder
 import io.github.vjoy233.vradio.player.PlaybackService
 import java.util.concurrent.TimeUnit
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -43,12 +45,22 @@ class PlaybackSmokeTest {
   val guard = TestUtil.dataGuard() // review#40 P1：快照 + try/finally 恢复（含 fixture 的 srcmem2 键清理）
 
   private lateinit var base: String
+  private var scenario: ActivityScenario<MainActivity>? = null
 
   @Before
   fun requireFixture() {
     AndroidSmokeTest.logFixtureEnv(TAG) // fixture 版本/URL/设备 API/APK 版本进 instrumentation 日志（报告在案）
     base = AndroidSmokeTest.assumeFixture() // 未接 fixture：assume 失败 = 本类用例全跳过（骨架保持绿）
     AndroidSmokeTest.assumeFixtureReachable(base) // ciRequired 模式端口不通直接 fail；本地无参数保持 skip
+    // Android 15 音频焦点加固：非前台应用直接请求焦点会被系统拒绝，ExoPlayer 自动暂停；这两条用例绕过 UI
+    // 直调 PlayerHolder，故显式把主 Activity 拉到前台（与 UiRedesignSmokeTest 同款），不关生产音频焦点处理。
+    scenario = ActivityScenario.launch(MainActivity::class.java)
+  }
+
+  @After
+  fun closeApp() {
+    runCatching { scenario?.close() } // 先收 Activity，再由 dataGuard Rule 收播放并恢复数据（与 UiRedesign 同序）
+    scenario = null
   }
 
   @Test

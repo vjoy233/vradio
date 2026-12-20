@@ -286,6 +286,7 @@ class UiRedesignSmokeTest {
       composeRule.onAllNodesWithText("个源，点行切换", substring = true).fetchSemanticsNodes().isNotEmpty()
     }
     systemBack()
+    composeRule.waitUntil(5_000) { vmRef!!.playerExpanded.value && !vmRef!!.showSrc.value }
     assertTrue("返回后应回 Full Player（选源层收起，player=${vmRef!!.playerExpanded.value}, src=${vmRef!!.showSrc.value}）",
       vmRef!!.playerExpanded.value && !vmRef!!.showSrc.value)
     composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("正在播放").fetchSemanticsNodes().isNotEmpty() }
@@ -293,6 +294,7 @@ class UiRedesignSmokeTest {
     composeRule.onNodeWithText("歌史").performClick()
     composeRule.waitUntil(5_000) { composeRule.onAllNodesWithText("歌曲历史").fetchSemanticsNodes().isNotEmpty() }
     systemBack()
+    composeRule.waitUntil(5_000) { vmRef!!.playerExpanded.value && !vmRef!!.showSongs.value }
     assertTrue("返回后应回 Full Player（歌史层收起，player=${vmRef!!.playerExpanded.value}, songs=${vmRef!!.showSongs.value}）",
       vmRef!!.playerExpanded.value && !vmRef!!.showSongs.value)
     systemBack()

@@ -8,6 +8,9 @@
 # 就是验证启动/端口传递协议，参数链退化为「全 skip 绿 job」必须红脸；本地手动 dispatch 不传该参数保持 skip。
 # 失败必查 artifact：
 # instrumentation 报告 + logcat（tag VRadioSmoke 有 fixture 版本/设备 API/APK 版本）+ fixture 日志。
+# Linux 模拟器走 KVM 硬件加速：runner 默认无权读写 /dev/kvm，action 会静默降级 -accel off；
+# 新版 emulator 已拒绝软件模拟，必须先放开 KVM 权限（缺失则本步直接失败，不耗 10 分钟等超时）。
+# ⚠ android-emulator-runner 按行拆分 script，每行独立 sh -c：不能跨行反斜杠续行，退出码/logcat 必须放在同一行。
 name: android-instrumented-draft
 
 on:
@@ -30,6 +33,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+      - name: 启用 KVM 硬件加速
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: 启动本地固定流 fixture（宿主 0.0.0.0 随机端口，模拟器经 10.0.2.2 访问）
         run: |
           node test/harness/android-fixture.js --list          # 路由清单进日志（与测试断言对账）
@@ -52,13 +62,7 @@ jobs:
           arch: x86_64
           profile: pixel_2
           script: |
-            set +e
-            android/gradlew --project-dir android connectedDebugAndroidTest --stacktrace \
-              -Pandroid.testInstrumentationRunnerArguments.fixtureBaseUrl=$FIXTURE_BASE \
-              -Pandroid.testInstrumentationRunnerArguments.ciRequired=1
-            CODE=$?
-            adb logcat -d > "$GITHUB_WORKSPACE/instrumented-logcat.txt" || true   # 失败必查：VRadioSmoke tag 在案
-            exit $CODE
+            set +e; android/gradlew --project-dir android connectedDebugAndroidTest --stacktrace -Pandroid.testInstrumentationRunnerArguments.fixtureBaseUrl="$FIXTURE_BASE" -Pandroid.testInstrumentationRunnerArguments.ciRequired=1; CODE=$?; adb logcat -d > "$GITHUB_WORKSPACE/instrumented-logcat.txt" || true; exit $CODE
       - name: 收尾 fixture 进程
         if: always()
         run: |

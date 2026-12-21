@@ -60,7 +60,9 @@
     文件侧 Library 兜底，AppVm onCleared 回装）、`WidgetPush`（AppVm + PlaybackService 双收集
     `PlayerHolder.ui` 推送，幂等；曲讯节流 ≥5s）、`WidgetState`（纯 JVM：快照 JSON round-trip/
     `shouldPush` 节流/`stepIdx` 环形切台/展示文案）。**widget action 只携带固定 action 字符串，
-    不携带外部 URL/可执行内容**；台标位图化留 TODO（首版首字母色块，phParams 同款色相 hash）。
+    不携带外部 URL/可执行内容**；`MediaController` 全部方法（含 `release`/`releaseFuture`）必须在
+    Builder 的 applicationLooper（显式主 Looper）调用；连接/等结果留 IO（主线程 `get` 会死锁），
+    发令/释放在 Main；失败 `Log.w` 不静默（#147）。台标位图化留 TODO（首版首字母色块，phParams 同款色相 hash）。
   - `network/NetworkPolicy.kt`（纯 JVM，ConnectivityManager 经 `NetProbe` 接口注入）：
     `state()` = WIFI/CELLULAR/OFFLINE/UNKNOWN；`allow(op, rules)` → `Decision(ALLOW|CONFIRM|DENY, 原因)`，
     矩阵按 §9.2 表——**播放两网都允许、永远不被静默阻断（离线也不拦）**；SINGLE_CHECK 移动数据

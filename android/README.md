@@ -105,7 +105,9 @@ instrumented smoke（`app/src/androidTest/`：启动/资产 + 播放控制 + 备
   失败报告按 L4 要求逐项在案（报告 + logcat + fixture 日志，见 workflow artifact）。
 - **执行分层**：稳定模拟器（GitHub Actions `android-instrumented-draft.yml`，当前 workflow_dispatch/夜间草案，
   首次 dispatch 只验镜像/协议可用性）为 PR/夜间候选；实体设备只做发布前验收——音频焦点让位/恢复、
-  Widget 播放/⏮⏭、后台/进程回收恢复快照属发布前设备层用例，不进模拟器门。
+  后台/进程回收恢复快照属发布前设备层用例，不进模拟器门。Widget **命令接线**（`WidgetCommands` 直调 +
+  provider 广播 → 播放链 + 控制器释放）已由 `WidgetControlSmokeTest` 进模拟器夜间套件；Widget 实机点击、
+  真实起播/焦点/冷启动仍属发布前设备层验收（#147）。
 
 ## 发布（M5）
 

@@ -1,8 +1,10 @@
 # VRadio 📻
 
+**简体中文** | [English](README.en.md)
+
 > 零依赖的本地网络电台播放器 —— 国内电台为主、海外电台为辅，无需翻墙，`npm start` 即听；另附安卓原生版（Kotlin + Compose + Media3）。
 
-在浏览器里收听 1600+ 电台：央广/国际台全系、全国省市地方台、音乐/文艺频率，**以及 150+ 个实测可直连的欧美主流音乐台**（Radio Paradise / Classic FM / Heart / Skyrock / SomaFM…）和 CNN / NPR / BBC 等国际新闻台。Web 端核心约 6500 行（前端七模块 + Node 服务端/同步引擎），无 npm 依赖、无构建步骤，不收集任何数据，纯本地运行；安卓版与 Web 版数据同源、格式互通（见 [android/README.md](android/README.md)）。
+在浏览器里收听 1600+ 电台：央广/国际台全系、全国省市地方台、音乐/文艺频率，**以及上百个实测可直连的欧美主流音乐台**（Radio Paradise / Classic FM / Heart / Skyrock / SomaFM…）和 CNN / NPR / BBC 等国际新闻台。Web 端核心约 8000 行（13 个前端模块 + index.html + Node 服务端/同步引擎），无 npm 依赖、无构建步骤，不收集任何数据，纯本地运行；安卓版与 Web 版数据同源、格式互通（见 [android/README.md](android/README.md)）。
 
 ## 特性
 
@@ -99,7 +101,7 @@ lint/typecheck 无配置；改动先跑 `npm test` 烟雾回归，行为验证 =
 
 ## 源的更新与维护
 
-电台源是本项目的重中之重，流地址天然会漂移/下线。VRadio 用「双上游 + 三层感知」应对：
+电台源是本项目的重中之重，流地址天然会漂移/下线。VRadio 用「双上游 + 四层感知」应对：
 
 **双上游**
 
@@ -108,7 +110,7 @@ lint/typecheck 无配置；改动先跑 `npm test` 烟雾回归，行为验证 =
 | [gaotianliuyun/gao](https://github.com/gaotianliuyun/gao) | 国内 1400+ 电台（央广/地方/音乐/中国广播） | 一键同步直接拉取上游 radio.txt |
 | [AlonDrilich/radio-playlists](https://github.com/AlonDrilich/radio-playlists)（Radio Browser 数据镜像） | 全球 top-500 高票电台 | 一键同步时过滤欧美国家 → **逐个实测**（4.5s 超时、需持续吐数据）→ 只保留活流 |
 
-Radio Browser 官方 API 在国内直连不可达，走 GitHub 镜像 + api.github.com 拉取（并带 gh CLI 回退）。
+同步从 GitHub 镜像拉取（经 api.github.com，失败回退 gh CLI），不依赖 Radio Browser 官方 API。官方 API 镜像现已可直连，但按台名匹配我们 1600+ 台不可靠，未用于概览富化（见下方实测记录）。
 
 **四层死链感知**
 
@@ -185,6 +187,12 @@ vradio/
 ├── sync.js           # 同步/体检编排（手动全量 + 开机静默 + 同步后增量 + 首启基线四通道；diff 摘要 + 收藏台点名）：只调用 App/Player 暴露的接口
 ├── features.js       # 发布开关（metadataV2/listenStats/discovery/uiRefresh；C3 discoverySidecar 固定默认 false，localStorage['feat.*'] 可临时覆盖）
 ├── srcorder.js       # 源顺序/禁用决策纯函数（Web/安卓双端同语义单一来源，applyCfg 与播放决策链共用）
+├── quality-store.js  # 源质量 sidecar 客户端：/api/quality 事件合并与幂等、file:// 本地降级、30 天稳定性评估（不进 radio.* 主 Store/备份）
+├── metadata.js       # 曲讯事件管线：ICY 曲名归一化/拆分、世代校验、当前曲讯更新、歌曲历史/MediaSession/UI
+├── listen-stats.js   # 本地收听统计：仅 PLAYING 计时、按自然日分桶与跨午夜拆分、/api/listenstats 幂等增量、90 天裁剪
+├── playlist-import.js # 歌单导入解析：PLS/XSPF/ASX/m3u/纯 URL 五格式统一解析，纯本地零网络请求、长度/深度封顶
+├── backup.js         # 备份 v3 纯逻辑内核：版本识别、键白名单、sidecar 迁移裁剪、导入提交与失败回滚
+├── freshness.js      # 新鲜度偏好与时钟状态机：按资产刷新时间判定 fresh/due/unknown，提示冷却与暂缓
 ├── server.js         # 静态服务 + /proxy 流代理 + /api/*（sync/check(含 detail=1 结构化探活)/mystation/nowplaying/store/quality/myradio/listenstats，SSRF/CSRF/键白名单护栏齐备）
 ├── update-sources.js # 源同步引擎：双上游拉取 + 欧美台逐个实测过滤 + 结构化探活 checkDetail + 台标提取 + diff 摘要 + 网络安全护栏（可独立 CLI 运行）
 ├── contracts/        # 双端契约单一来源：radio-keys.json 键白名单 + 诊断/质量/元数据/备份 v3/精选 sidecar schema + fixtures 黄金样本（Web/安卓两侧测试共同点名）
@@ -201,7 +209,7 @@ vradio/
 ├── hls.min.js        # 本地化的 hls.js v1.5.20（Apache-2.0）
 ├── my-radio.txt      # 个人补充列表（gitignored，页面自动合并、永不被同步覆盖）
 ├── data/             # 前端持久层主源 store.json（/api/store 写入；运行生成，gitignored）
-├── package.json      # npm start / sync / test 五档（见上方开发与测试）
+├── package.json      # npm start / sync / test 等脚本（见上方开发与测试）
 └── LICENSE           # MIT
 ```
 
